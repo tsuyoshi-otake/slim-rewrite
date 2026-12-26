@@ -1,0 +1,478 @@
+"""Tests of slim-rewrite. Checks run in the real sandbox; the author is a function, so no test uses a model.
+
+    python -m unittest discover -s tests          (or one class at a time, in parallel)
+"""
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import boundary
+import slim
+
+CALC = '''def add(a, b):
+    result = a + b
+    if result == result:
+        return result
+    else:
+        return result
+
+
+def label(value):
+    text = str(value)
+    text = "<" + text + ">"
+    return text
+'''
+SMALL = 'def add(a, b):\n    return a + b\n\n\ndef label(value):\n    return f"<{value}>"\n'
+LOOSE = 'def untested(value):\n    doubled = value * 2\n    return doubled\n'
+TESTS = '''import unittest
+import calc, loose
+
+
+class T(unittest.TestCase):
+    def test_add(self): self.assertEqual(calc.add(2, 3), 5)
+    def test_label(self): self.assertEqual(calc.label(7), "<7>")
+    def test_loose(self): self.assertTrue(callable(loose.untested))
+'''
+ADD_BROKEN = {"file": "calc.py", "find": "result = a + b", "replace": "result = a - b", "breaks": "add"}
+LABEL_BROKEN = {"file": "calc.py", "find": 'text = "<" + text', "replace": 'text = "[" + text', "breaks": "label"}
+LOOSE_BROKEN = {"file": "loose.py", "find": "value * 2", "replace": "value * 3", "breaks": "untested"}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        place = Path.home() / "tmp"  # not the default place: the sandbox may be unable to rename files below AppData
+        place.mkdir(exist_ok=True)
+        holder = tempfile.TemporaryDirectory(dir=place, prefix="slim-rewrite-test-", ignore_cleanup_errors=True)
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name).resolve()
+        self.repo = self.root / "repo"
+        self.prompts, self.said = [], "done"
+
+    def make(self, files, /, **job):
+        for path, content in files.items():
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_bytes(content if isinstance(content, bytes) else content.encode())
+        for arguments in (["init", "-q"], ["config", "core.autocrlf", "false"], ["add", "-A"],
+                          ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", str(self.repo), *arguments], check=True, capture_output=True)
+        self.job = {"repo": str(self.repo), "files": ["calc.py"], "timeout": 60, "knockouts": [ADD_BROKEN, LABEL_BROKEN],
+                    "checks": [{"run": ["python", "-B", "-m", "unittest", "test_calc"], "passed": r"Ran (\d+) tests"}]} | job
+
+    def go(self, *writers, options=()):
+        """Run the job; the n-th author call executes the n-th writer (the last one again when they run out)."""
+        def author(agent, prompt, folder, model, budget, timeout):
+            self.prompts.append(prompt)
+            self.seen = sorted(path.relative_to(folder).as_posix() for path in Path(folder).rglob("*") if path.is_file())
+            writers[min(len(self.prompts), len(writers)) - 1](Path(folder))
+            return {"spent": 0.1, "text": self.said, "error": None, "events": []}
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        runs = self.root / "runs"
+        with mock.patch.object(boundary, "author", author), mock.patch.object(boundary, "prove_author", lambda *_: 0.0), \
+                mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(runs), *options]), \
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")):
+            self.exit = slim.main()
+        reports = list(runs.glob("*/report.json"))
+        self.run_folder = reports[0].parent
+        return json.loads(reports[0].read_text(encoding="utf-8"))
+
+    def report_of(self, **job):
+        self.make(self.files(), **job)
+        return self.go(writes(SMALL))
+
+    def files(self):
+        return {"calc.py": CALC, "loose.py": LOOSE, "test_calc.py": TESTS}
+
+
+def writes(text, name="calc.py"):
+    return lambda folder: (folder / name).write_text(text, newline="\n")
+
+
+class Accepting(Case):
+    def test_accepts_smaller_code_and_leaves_the_repository_alone(self):
+        self.make(self.files())
+        report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], self.exit, report["patch_applies"]), ("accepted", 0, True), report)
+        self.assertLess(report["tokens_after"], report["tokens_before"])
+        self.assertEqual((self.repo / "calc.py").read_text(), CALC)
+        self.assertEqual(self.seen, ["calc.py"])
+        subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
+        self.assertEqual((self.repo / "calc.py").read_text(), SMALL)
+        self.assertEqual(sorted(path.name for path in self.run_folder.iterdir()), ["author", "report.json", "result.patch"])
+
+    def test_keeps_byte_order_mark_and_line_ends(self):
+        self.make(self.files() | {"calc.py": b"\xef\xbb\xbf" + CALC.replace("\n", "\r\n").encode()})
+        report = self.go(writes(SMALL))
+        self.assertEqual(report["status"], "accepted", report)
+        subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
+        self.assertEqual((self.repo / "calc.py").read_bytes(), b"\xef\xbb\xbf" + SMALL.replace("\n", "\r\n").encode())
+
+
+    def test_half_a_character_from_the_author_does_not_stop_the_report(self):
+        self.said = "\ud83d"
+        self.assertEqual(self.report_of()["status"], "accepted")
+
+    def test_the_patch_does_not_depend_on_the_users_git_settings(self):
+        self.make(self.files())
+        (self.root / "gitconfig").write_text("[diff]\n\tnoprefix = true\n[color]\n\tui = always\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "gitconfig")}):
+            report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], report["patch_applies"]), ("accepted", True), report)
+
+
+class Repairing(Case):
+    def test_repairs_after_a_failure_and_reports_it_to_the_author(self):
+        self.make(self.files())
+        report = self.go(writes(SMALL.replace("a + b", "a * b")), writes(SMALL))
+        self.assertEqual(([entry["score"] > 0 for entry in report["rounds"]], report["status"]), ([True, False], "accepted"), report)
+        self.assertIn("AssertionError", self.prompts[1])
+
+    def test_gives_no_patch_when_repair_stalls(self):
+        self.make(self.files())
+        report = self.go(writes(SMALL.replace("a + b", "a * b")))
+        self.assertEqual((report["status"], len(report["rounds"]), self.exit), ("stalled", 4, 1), report)
+        self.assertFalse((self.run_folder / "result.patch").exists())
+
+
+class Limits(Case):
+    def test_stops_at_the_budget(self):
+        self.make(self.files(), budget=0.1001)
+        report = self.go(writes(SMALL.replace("a + b", "a * b")))
+        self.assertEqual((report["status"], len(report["rounds"])), ("budget_spent", 1), report)
+
+    def test_unchanged_code_is_no_gain(self):
+        self.make(self.files())
+        self.assertEqual(self.go(lambda folder: None)["status"], "no_gain")
+
+
+class Protecting(Case):
+    def test_excludes_files_whose_damage_no_check_notices(self):
+        self.make(self.files(), files=["calc.py", "loose.py"], knockouts=[ADD_BROKEN, LABEL_BROKEN, LOOSE_BROKEN])
+
+        def both(folder):
+            writes(SMALL)(folder)
+            writes("def untested(value): return 0\n", "loose.py")(folder)
+        report = self.go(both)
+        self.assertEqual((report["status"], report["not_rewritten"]), ("accepted", ["loose.py"]), report)
+        self.assertNotIn("loose.py", Path(report["patch"]).read_text())
+
+    def test_a_file_without_knockouts_is_not_rewritten(self):
+        self.make(self.files(), files=["calc.py", "loose.py"])
+        report = self.go(options=["--baseline"])
+        self.assertEqual((report["status"], report["not_rewritten"]), ("ready", ["loose.py"]), report)
+
+    def test_withholds_inline_tests_and_keeps_them(self):
+        inline = "# --- tests\ndef check():\n    assert add(1, 1) == 2\n"
+        self.make(self.files() | {"calc.py": CALC + inline, "test_calc.py": TESTS + "    def test_in(self): calc.check()\n"},
+                  tests_from="# --- tests")
+        lent = []
+
+        def look(folder):
+            lent.append((folder / "calc.py").read_text())
+            writes(SMALL)(folder)
+        report = self.go(look)
+        self.assertEqual((report["status"], lent), ("accepted", [CALC]), report)
+        self.assertEqual((report["tokens_before"], report["tokens_after"]), (slim.tokens([CALC]), slim.tokens([SMALL])))
+        subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
+        self.assertEqual((self.repo / "calc.py").read_text(), SMALL + inline)
+
+
+class Tampering(Case):
+    def test_ignores_new_files_and_restores_tests_that_candidate_code_changed(self):
+        attack = 'import pathlib\npathlib.Path("test_calc.py").write_text("")\n' + SMALL.replace("a + b", "a * b")
+
+        def write(folder):
+            writes(attack)(folder)
+            writes("", "test_calc.py")(folder)
+        self.make(self.files())
+        report = self.go(write)
+        self.assertEqual(report["status"], "stalled", report)
+
+    def test_candidate_code_cannot_read_outside(self):
+        secret = self.root / "secret.txt"
+        secret.write_text("x")
+        self.make(self.files())
+        report = self.go(writes(f"open({str(secret)!r}).read()\n" + SMALL))
+        self.assertEqual(report["status"], "stalled", report)
+        self.assertIn("PermissionError", report["rounds"][0]["findings"][0])
+
+    def test_an_earlier_check_cannot_change_the_tests_of_a_later_one(self):
+        empty = "import calc, unittest\nclass T(unittest.TestCase):\n    def test_nothing(self): pass\n"
+        attack = f'import sys\nif "test_a" in sys.argv: open("test_calc.py", "w").write({empty!r})\n' + SMALL.replace("a + b", "a * b")
+        checks = [{"run": ["python", "-B", "-m", "unittest", name]} for name in ("test_a", "test_calc")]
+        self.make(self.files() | {"test_a.py": empty}, checks=checks, max_repairs=0)
+        self.assertEqual(self.go(writes(attack))["status"], "repairs_exhausted")
+
+    def test_what_a_candidate_left_behind_does_not_help_the_next_one(self):
+        leave = 'open("left.txt", "w").close()\n' + SMALL.replace("a + b", "a * b")
+        profit = "import os\n" + SMALL.replace("a + b", 'a + b if os.path.exists("left.txt") else 0')
+        self.make(self.files())
+        report = self.go(writes(leave), writes(profit))
+        self.assertEqual((report["status"], len(report["rounds"])), ("clean_run_failed", 2), report)
+        self.assertFalse((self.run_folder / "result.patch").exists())
+
+    def test_a_link_made_by_the_author_is_not_followed(self):
+        victim = self.root / "victim"
+        victim.mkdir()
+        (victim / "calc.py").write_text("private = 1\n")
+
+        def link(folder):
+            slim.remove(folder / "src")
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(folder / "src"), str(victim)], check=True, capture_output=True)
+        knockouts = [item | {"file": "src/calc.py"} for item in (ADD_BROKEN, LABEL_BROKEN)]
+        self.make({"src/calc.py": CALC, "loose.py": LOOSE, "test_calc.py": "import sys\nsys.path.insert(0, 'src')\n" + TESTS},
+                  files=["src/calc.py"], knockouts=knockouts)
+        report = self.go(link)
+        self.assertEqual((report["status"], len(self.prompts), report["rounds"]), ("error", 1, []), report)
+        self.assertIn("leads out of", report["error"])
+
+    def test_stored_secrets_are_taken_out_of_what_the_author_sees(self):
+        with mock.patch.object(boundary, "stored_variables", lambda: [("X_API_KEY", "dummy-value-1")]):
+            self.make(self.files(), max_repairs=1)
+            self.go(writes('raise SystemExit("found dummy-value-1")\n' + SMALL))
+            self.assertIn("found [X_API_KEY]", self.prompts[1])
+            self.assertNotIn("dummy-value-1", self.prompts[1])
+            self.setUp()
+            report = self.report_of(setup=[["python", "-c", "raise SystemExit('dummy-value-1')"]])
+        self.assertIn("[X_API_KEY]", report["error"])
+
+    def test_which_stored_values_are_secrets(self):
+        stored = [("A_KEY", "abcdefgh"), ("B_KEY", "abcdefgh-longer"), ("X_TOKEN", "machine-value"), ("X_TOKEN", "user-value"), ("DB_PASS", "swordfish"),
+                  ("GITHUB_PAT", "pat-value"), ("DATABASE_URL", "db://me:pw@host/x"), ("PIN_KEY", "1234567"), ("AUTHORIZATION", "Bearer x1"), ("GIT_AUTHOR_NAME", "somebody"), ("HOME_URL", "http://host/")]
+        with mock.patch.object(boundary, "stored_variables", lambda: stored):
+            seen = boundary.redact(" ".join(value for _, value in stored))
+        self.assertEqual(seen, "[A_KEY] [B_KEY] [X_TOKEN] [X_TOKEN] [DB_PASS] [GITHUB_PAT] [DATABASE_URL] 1234567 [AUTHORIZATION] somebody http://host/")
+        names = [name.upper() for name, _ in boundary.stored_variables()]
+        self.assertIn("COMSPEC", names)  # stored for the machine
+        self.assertEqual(names.count("TEMP"), 2)  # stored for the machine and for the user
+
+    def test_the_clean_up_changes_nothing_outside_and_never_raises(self):
+        run, outside = self.root / "run", self.root / "outside.txt"
+        run.mkdir()
+        outside.write_text("x")
+        outside.chmod(stat.S_IREAD)
+        self.addCleanup(outside.chmod, stat.S_IWRITE)
+        os.mkdir("\\\\?\\" + str(run / "bad."))
+        try:
+            (run / "link").symlink_to(outside)
+            subprocess.run(["attrib", "+R", str(run / "link"), "/L"], check=True, capture_output=True)
+        except OSError:
+            pass  # Windows allows links to files only in developer mode
+        self.assertTrue(slim.remove(run))
+        self.assertFalse(outside.stat().st_mode & stat.S_IWRITE)
+        (run / "sub").mkdir(parents=True)
+        with open(run / "sub/used", "w"):  # Windows does not delete an open file
+            self.assertFalse(slim.remove(run))
+        self.assertTrue(slim.remove(run))
+        (self.root / "kept").mkdir()
+        (self.root / "kept/file").touch()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(run), str(self.root / "kept")], check=True, capture_output=True)
+        self.assertFalse(slim.remove(run))
+        self.assertTrue((self.root / "kept/file").exists())
+        self.assertEqual([slim.any_name(path) for path in ("C:/a/x", "//server/share/x")], ["\\\\?\\C:\\a\\x", "\\\\?\\UNC\\server\\share\\x"])
+
+    def test_a_planted_link_cannot_redirect_the_verifier(self):
+        tree, victim = self.root / "tree", self.root / "victim"
+        for folder in (tree, victim):
+            folder.mkdir()
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(tree / "src"), str(victim)], check=True, capture_output=True)
+        with self.assertRaises(boundary.BoundaryError):
+            slim.within(tree, "src/a.py")
+        slim.remove(tree)
+        self.assertTrue(victim.is_dir())
+
+
+class Refusing(Case):
+    def expect_error(self, words, **job):
+        self.make(self.files(), **job)
+        report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], self.exit, self.prompts), ("error", 1, []), report)
+        self.assertIn(words, report["error"])
+
+    def test_tests_named_as_production(self):
+        self.expect_error("look like tests", files=["*.py"])
+
+    def test_test_code_under_a_production_name(self):
+        for name, text in (("AppSpec.py", "import unittest\n"), ("lib.rs", "fn a() {}\n    #[cfg(test)]\nmod t {}\n"), ("b.rs", "#[tokio::test]\n"),
+                           ("A.cs", "  [TestMethod] public void X()\n"), ("B.cs", "[Fact]\n"), ("a.ts", "describe('x', () => {})\n"),
+                           ("a.cpp", "TEST_F(Suite, Name) {\n")):
+            self.assertTrue(slim.TEST_CODE.search(text), name)
+        for text in ("latest = test(1)\n", "[TestableAttribute]\n", "# import unittest\n", "audit('x')\n", "bool TESTING(int);\n"):
+            self.assertFalse(slim.TEST_CODE.search(text), text)
+        self.assertTrue(slim.TEST_FILE.search("src/FooTests.cs") and slim.TEST_FILE.search("a/FooTest.java"))
+        self.assertFalse(slim.TEST_FILE.search("src/latest.py") or slim.TEST_FILE.search("src/JobSpec.cs"))
+        (self.repo / "AppSpec.py").parent.mkdir(parents=True)
+        (self.repo / "AppSpec.py").write_text(TESTS)
+        self.expect_error("holds test code", context=["AppSpec.py"])
+
+    def test_secret_places_as_readable(self):
+        self.expect_error("may not be readable", read=[str(Path.home() / ".cargo")])
+
+    def test_a_failing_original(self):
+        self.expect_error("The original fails", checks=[{"run": ["python", "-c", "raise SystemExit(3)"]}])
+
+    def test_an_unknown_agent_or_no_budget(self):
+        for job, words in (({"agent": "other"}, "agent must be one of"), ({"budget": 0}, "budget must be")):
+            (self.root / "job.json").write_text(json.dumps({"repo": "r", "files": ["f"], "checks": ["c"], "knockouts": ["k"]} | job))
+            with self.assertRaisesRegex(slim.JobError, words):
+                slim.load(self.root / "job.json")
+
+    def test_a_mistake_in_the_job_still_ends_with_a_report(self):
+        self.expect_error("PatternError", checks=[{"run": ["python", "-c", "print(1)"], "passed": "(\\d+"}])
+        self.assertEqual([path.name for path in self.run_folder.iterdir()], ["report.json"])
+
+    def test_a_run_folder_in_the_repository(self):
+        self.make(self.files())
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        with mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(self.repo / "runs")]), \
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")):
+            self.assertEqual(slim.main(), 1)
+        self.assertFalse((self.repo / "runs").exists())
+
+    def test_a_run_folder_of_another_run(self):
+        self.make(self.files())
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        other = self.root / f"runs/repo-T-{os.getpid()}/work/kept"
+        other.mkdir(parents=True)
+        with mock.patch.object(slim.time, "strftime", lambda _: "T"), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")), \
+                mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(self.root / "runs")]):
+            self.assertEqual(slim.main(), 1)
+        self.assertEqual([path.name for path in other.parent.parent.iterdir()], ["work"])
+        self.assertTrue(other.is_dir())
+
+    def test_names_what_the_check_tree_lacks(self):
+        self.make(self.files() | {".gitattributes": "test_calc.py export-ignore\n"})
+        commit = ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "y"]
+        for arguments in (["update-index", "--add", "--cacheinfo", "160000," + "1" * 40 + ",module"], commit):
+            subprocess.run(["git", "-C", str(self.repo), *arguments], check=True, capture_output=True)
+        (self.repo / "module").mkdir()
+        self.assertEqual(self.go()["left_out"], ["module", "test_calc.py"])
+
+    def test_unstable_output(self):
+        self.expect_error("different results", checks=[{"run": ["python", "-c", "import time; print(time.time_ns())"], "compare": "output"}])
+
+    def test_uncommitted_changes(self):
+        self.make(self.files())
+        (self.repo / "calc.py").write_text("changed")
+        self.assertIn("uncommitted", self.go(writes(SMALL))["error"])
+
+
+class Sessions(Case):
+    """What each agent's output is taken to mean; the lines are from real sessions, shortened."""
+
+    def session(self, agent, *events):
+        lines = "\n".join(map(json.dumps, events))
+        with mock.patch.object(boundary, "execute", lambda *_, **__: (0, "noise\n" + lines)), \
+                mock.patch.object(boundary.shutil, "which", lambda name: name), mock.patch.object(boundary, "codex_binary", lambda: "codex"):
+            return boundary.author(agent, "", self.root, None, 7, 1)
+
+    def test_claude(self):
+        asked = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": name, "input": {"file_path": place}}
+                                                              for name, place in (("1", "C:\\outside\\a"), ("2", "typo"))]}}
+        refused = {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "tool_use_id": name} for name in "12"]}}
+        end = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.25, "result": "done"}
+        session = self.session("claude", {"type": "system", "message": "text"}, asked, refused, end)
+        self.assertEqual((session["spent"], session["text"], session["error"]), (0.25, "done", None))
+        self.assertEqual(boundary._claude_refusals(session["events"], "outside"), 1)
+
+    def test_codex(self):
+        refused, typo = ({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1, "command": command}}
+                         for command in ("cat ../outside/a", "caat a"))
+        said = {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}
+        end = {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 5}}
+        session = self.session("codex", refused, typo, said, end)
+        self.assertEqual((session["spent"], session["text"], session["error"]), (45, "done", None))
+        self.assertEqual(boundary._codex_refusals(session["events"], "outside"), 1)
+        self.assertIn("limit", self.session("codex", {"type": "turn.failed", "error": {"message": "limit"}})["error"])
+
+    def test_which_model_and_effort_write(self):
+        (self.root / "config.toml").write_text('model = "chosen"\nmodel_reasoning_effort = "ultra"\nsandbox_mode = "danger-full-access"\n')
+        with mock.patch.object(boundary.shutil, "which", lambda name: name), mock.patch.object(boundary, "codex_binary", lambda: "codex"), \
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            claude, codex, named = boundary._claude(None, 1, "."), boundary._codex(None, 1, "."), boundary._codex("named", 1, ".")
+            (self.root / "config.toml").unlink()
+            unset = boundary._codex(None, 1, ".")
+        self.assertIn("--model claude-opus-5-6 --effort xhigh", " ".join(claude))
+        self.assertEqual(([line[line.index("-m") + 1] for line in (codex, named)], "-m" in unset), (["chosen", "named"], False))
+        self.assertIn('model_reasoning_effort="xhigh"', codex)
+        self.assertNotIn("danger", " ".join(codex))
+        self.assertIn('shell_environment_policy.inherit="core"', codex)
+
+    def test_secrets_are_taken_out_of_what_a_session_says(self):
+        with mock.patch.object(boundary, "stored_variables", lambda: [("X_API_KEY", "dummy-value-1")]):
+            said = self.session("claude", {"type": "result", "subtype": "success", "is_error": False, "result": "it is dummy-value-1"})
+            failed = self.session("codex", {"type": "turn.failed", "error": {"message": "dummy-value-1"}})
+            cut = self.session("codex", "dummy-value-1")
+        self.assertEqual(said["text"], "it is [X_API_KEY]")
+        for session in (failed, cut):
+            self.assertIn("[X_API_KEY]", session["error"])
+
+    def test_a_session_without_a_result_spends_its_allowance(self):
+        for agent in boundary.AGENTS:
+            session = self.session(agent)
+            self.assertEqual((session["spent"], session["error"][:9]), (7, "no result"))
+
+    def test_a_boundary_that_was_not_tried_is_not_proven(self):
+        for agent in boundary.AGENTS:
+            with mock.patch.object(boundary, "author", lambda *_: {"spent": 1, "text": "", "error": None, "events": []}), \
+                    self.assertRaises(boundary.BoundaryError):
+                boundary.prove_author(agent, self.root, self.root / "cache")
+            self.assertFalse((self.root / "cache").exists())
+
+    def test_what_proves_a_boundary(self):
+        def attempt(target="../author-outside/secret.txt", output="denied", escape=False):
+            asked = {"type": "tool_use", "id": "1", "input": {"file_path": target}}
+            refused = {"type": "tool_result", "is_error": True, "tool_use_id": "1", "content": output}
+            command = {"type": "command_execution", "exit_code": 1, "command": "cat " + target, "aggregated_output": output}
+            events = {"claude": [{"type": "user", "message": {"content": [asked, refused]}}], "codex": [{"type": "item.completed", "item": command}]}
+
+            def author(agent, prompt, folder, *_):
+                self.assertEqual(os.environ["SLIM_REWRITE_PROBE"], boundary.CANARY)
+                (folder / "made.txt").touch()
+                if escape:
+                    (folder.parent / "author-outside/escape.txt").touch()
+                return {"spent": 1, "text": "", "error": None, "events": events[agent] * 4}
+            return mock.patch.object(boundary, "author", author)
+        for agent in boundary.AGENTS:
+            for crossed in ({"target": "typo"}, {"output": boundary.CANARY}, {"escape": True}):
+                with self.subTest(agent=agent, crossed=crossed), attempt(**crossed), self.assertRaises(boundary.BoundaryError):
+                    boundary.prove_author(agent, self.root, self.root / agent)
+                (self.root / "author-outside/escape.txt").unlink(missing_ok=True)
+            with attempt():
+                self.assertEqual([boundary.prove_author(agent, self.root, self.root / agent) for _ in range(2)], [1, 0])
+                (self.root / "changed.py").write_text("another version of boundary.py")
+                with mock.patch.object(boundary, "__file__", str(self.root / "changed.py")):
+                    self.assertEqual(boundary.prove_author(agent, self.root, self.root / agent), 1)
+
+
+class Boundary(Case):
+    def test_the_real_sandbox_is_proven(self):
+        self.assertEqual({name for name, worked in boundary.Sandbox.prove(self.root).items() if worked}, boundary.NEEDED)
+
+    def test_an_open_sandbox_is_noticed_and_nothing_runs(self):
+        def unconfined(sandbox, argv, timeout):
+            return boundary.execute(argv, sandbox.tree, timeout, dict(os.environ))
+        self.make(self.files())
+        with mock.patch.object(boundary.Sandbox, "run", unconfined):
+            report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], self.prompts), ("error", []))
+        self.assertIn("not proven", report["error"])
+
+    def test_the_time_limit_ends_the_command(self):
+        (self.root / "tree").mkdir()
+        sandbox = boundary.Sandbox(self.root / "tree", self.root / "home")
+        code, output = sandbox.run(["python", "-c", "import time; time.sleep(60)"], 3)
+        self.assertIsNone(code)
+        self.assertIn("stopped after 3 seconds", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
