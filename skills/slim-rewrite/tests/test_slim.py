@@ -2,12 +2,14 @@
 
     python -m unittest discover -s tests          (or one class at a time, in parallel)
 """
+import _thread
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -141,6 +143,28 @@ class Accepting(Case):
         subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
         self.assertEqual((self.repo / "calc.py").read_bytes(), b"\xef\xbb\xbf" + SMALL.replace("\n", "\r\n").encode())
 
+    def test_the_patch_fits_line_ends_that_git_would_convert(self):
+        self.make(self.files())
+        subprocess.run(["git", "-C", str(self.repo), "config", "core.autocrlf", "true"], check=True)
+        report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], report["patch_applies"]), ("accepted", True), report)
+        self.assertNotIn(b"\r", Path(report["patch"]).read_bytes())  # else it replaces every line
+        subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
+        self.assertEqual((self.repo / "calc.py").read_text(), SMALL)  # with this setting Git itself writes the line ends of Windows
+
+    def test_a_file_that_the_user_changed_meanwhile_is_left_alone(self):
+        for change in (lambda path: path.write_text("x = 1\n"), Path.unlink):
+            self.setUp()
+            self.make(self.files())
+
+            def write(folder):
+                writes(SMALL)(folder)
+                change(self.repo / "calc.py")
+            self.read = lambda prompt, folder: json.dumps({"better": "A" if (folder / "A/calc.py").read_text() == SMALL else "B", "why": "", "comments_only_in": {"A": [], "B": []},
+                                                           "changes": [{"change": "x"} | {side: {"read": ["calc.py:1-99"], "edit": ["calc.py:1"]} for side in "AB"}] * 3})
+            report = self.go(write)
+            self.assertEqual((report["status"], report["patch_applies"]), ("accepted", False), report)
+            self.assertIn("-    result = a + b", Path(report["patch"]).read_text())
 
     def test_half_a_character_from_the_author_does_not_stop_the_report(self):
         self.said = "\ud83d"
@@ -261,7 +285,7 @@ class Deciding(Case):
                 self.make(self.files() | {"calc.py": source})
                 report = self.go(writes(SMALL), writes(revision))
                 self.assertEqual((report["status"], len(self.reader_prompts), len(report["rounds"])), (status, calls, 2), report)
-                self.assertEqual(report["comments_to_check"], ["Keep these brackets ?"])
+                self.assertEqual(report["comments_to_check"], ["Keep these brackets ?"] if status == "not_better" else [reason, "Keep these brackets ?"])
                 self.assertIn("is gone: " + reason, self.prompts[1])
                 self.assertEqual((self.run_folder / "result.patch").exists(), status == "accepted")
 
@@ -271,8 +295,36 @@ class Deciding(Case):
             raise KeyboardInterrupt
         self.read = stop
         report = self.report_of()
+        self.assertIsNot(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
         self.assertEqual((report["status"], report["not_removed"], self.exit), ("error", [], 1), report)
         self.assertFalse(self.reader_views[0].exists())
+
+    def test_an_interrupt_during_the_clean_up_costs_nothing(self):
+        remove, removed = slim.remove, []
+
+        def interrupted(folder):
+            if folder.name in ("proof", "work", "patch") and self.reader_prompts:
+                removed.append(json.loads((folder.parent / "report.json").read_text(encoding="utf-8"))["status"])  # it is there already
+                _thread.interrupt_main()
+            return remove(folder)
+        with mock.patch.object(slim, "remove", interrupted):
+            report = self.report_of()
+        self.assertEqual((report["status"], report["not_removed"], set(removed), self.exit), ("accepted", [], {"accepted"}, 0), report)
+
+    def test_a_run_that_fails_late_leaves_no_patch(self):
+        git = slim.git
+
+        def stop(repo, *arguments):
+            if arguments[0] == "apply":
+                raise KeyboardInterrupt
+            return git(repo, *arguments)
+        with mock.patch.object(slim, "git", stop):
+            report = self.report_of()
+        self.assertEqual((report["status"], "patch" in report, (self.run_folder / "result.patch").exists()), ("error", False, False), report)
+        report = {"status": "error", "patch": "result.patch"}  # stopped after the patch, but before the end
+        with contextlib.redirect_stdout(io.StringIO()):
+            slim.finish(self.run_folder, report)
+        self.assertNotIn("patch", report)
 
     def test_an_objection_in_the_last_allowed_round_ends_the_run(self):
         self.opinions = [{"better": "old"}]
@@ -311,7 +363,7 @@ class Deciding(Case):
     def test_what_is_a_lost_comment(self):
         before = {"a.py": '"""Keep the order: the reader is old."""\nx = 1  # in ms\n'}
         self.assertEqual(worth.lost(["Keep the order", "in ms", "x = 1"], before, {"a.py": "y = 1\n"}), (["Keep the order", "in ms"], ["x = 1"]))
-        self.assertEqual(worth.lost(["Keep the order", "in ms"], before, {"b.py": "# keep\n# in ms\n# Keep the\n# order\n"}), ([], []))
+        self.assertEqual(worth.lost(["Keep the order", "in ms"], before, {"b.py": "# keep\n# in ms\n# Keep the\n# order\n"}), ([], ["Keep the order", "in ms"]))
         self.assertEqual(worth.lost(["# in ms"], before, {"a.py": "in ms\n"}), (["# in ms"], []))  # words in code are no comment
         self.assertEqual(worth.lost(["#"], {"a.py": "x = 1\n"}, {"a.py": "x\n"}), ([], []))
         for quote, gone, unsure in (("never written", [], ["never written"]), ("he order", [], ["he order"]), ("Keep the ord", [], ["Keep the ord"]),
@@ -499,11 +551,12 @@ class Finding(Case):
         many = {f"src/{number} 日本.py": big for number in range(20)}
         said = self.survey(many | {
             "src/lib.rs": "fn plain() {}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n" + big.replace("\ndef", "\n def") + "}\n" + plain,
-            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 300}, "src")
+            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/once.rs": "#[test]\nfn t() {}\n" + plain, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 300}, "src")
         self.assertEqual(len(re.findall(r"(?m)%  +\d+  +1  \d+ 日本\.py\r?$", said)), 20, said)
         self.assertRegex(said, r"(?m)%  +\d+  +1  early\.rs\r?$")  # the attribute does not end the production code
         self.assertIn("21 of 22 files", said)  # lib.rs counts, without the repetition in its tests
         self.assertNotIn("lib.rs", said)
+        self.assertRegex(said, r"a job would refuse them: fuzz\.rs\r?\n?$")
         self.assertNotIn("min.js", said)
         self.setUp()
         self.assertIn("nothing here is worth a rewrite", self.survey({"plain.py": plain}))
@@ -675,6 +728,7 @@ class Refusing(Case):
             self.assertTrue(slim.TEST_FILE.search(path), path)
         for path in ("src/latest.py", "src/JobSpec.cs", "latest/a.py", "src/contest.rs", "Testing/a.cs", "src/attest/a.rs"):
             self.assertFalse(slim.TEST_FILE.search(path), path)
+        self.assertFalse(slim.TEST_CODE.search("\n" * 200_000))  # at once
         (self.repo / "AppSpec.py").parent.mkdir(parents=True)
         (self.repo / "AppSpec.py").write_text(TESTS)
         self.expect_error("holds test code", context=["AppSpec.py"])

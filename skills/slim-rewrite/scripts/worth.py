@@ -117,7 +117,8 @@ def repeated(sources):
 
 def log(repo, *arguments):
     """git log of the current commit; an empty text when the repository has no history to show."""
-    done = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "-c", "core.quotepath=false", "-c", "log.showSignature=false", "log", *arguments],
+    done = subprocess.run(["git", "--literal-pathspecs", "-C", str(repo), "-c", "core.quotepath=false", "-c", "log.showSignature=false",
+                           "-c", "log.showRoot=true", "-c", "i18n.logOutputEncoding=utf-8", "log", *arguments],
                           capture_output=True)
     return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else ""
 
@@ -193,14 +194,15 @@ def answer(text):
 
 
 def lost(quotes, before, after):
-    """Quotes that are in no comment of `after`: those from comments of `before`, and those that are not found there either. A reader can
-    misquote, and can take code for a comment, so only the first are an objection; somebody has to look at the others."""
+    """The quotes that are from comments of `before` and in no comment of `after`, and all others. A reader can misquote, can take code for
+    a comment, and can mean one of several equal comments, so only the first are an objection; somebody has to look at the others."""
     def squeezed(texts):
         return f" {re.sub(r'\W+', ' ', ' '.join(texts)).strip()} "
     old, new = (squeezed(piece[0] for path, text in files.items() for piece in pieces(path, text)
                          if piece.lastgroup == "comment" or piece[0].startswith(('"""', "'''"))) for files in (before, after))
-    gone = [quote for quote in quotes if len(squeezed([quote])) > 2 and squeezed([quote]) not in new]
-    return [quote for quote in gone if squeezed([quote]) in old], [quote[:300] for quote in gone if squeezed([quote]) not in old]
+    said = [(quote, squeezed([quote])) for quote in quotes if squeezed([quote]).strip()]
+    gone = [quote for quote, words in said if words in old and words not in new]
+    return gone, [quote[:300] for quote, _ in said if quote not in gone]
 
 
 def read_once(ask, folder, before, after, expected, new):

@@ -18,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -29,7 +30,7 @@ import boundary
 import worth
 
 TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)(test_|tests?\.)|[._-](test|spec)s?\.|(?-i:[a-z0-9.]Tests?[./])", re.I)
-TEST_CODE = re.compile(r"""^\s*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\[(?:\w+::)*test\b|@Test\b
+TEST_CODE = re.compile(r"""^[ \t]*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\[(?:\w+::)*test\b|@Test\b
     |\#\[cfg\(test\)\](?!\s*(?:pub(?:\([^)\n]*\))?\s+)?(?:use\b|mod\s+\w+\s*;))
     |\[(?:STA)?(?:Test|TestMethod|TestClass|TestFixture|TestCase|Fact|Theory)\b|TEST(?:_[A-Z]+)?\s*\(
     |(?:describe|it|test)(?:\.\w+)*\(\s*['"`])""", re.M | re.X)
@@ -363,6 +364,16 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
     return None
 
 
+def on_disk(original, path):
+    """The original file with the line ends it has in the user's checkout. Where Git converts them (core.autocrlf), those of the archive
+    can differ, and a patch with these would not apply."""
+    with contextlib.suppress(OSError, JobError):  # the user may have changed it meanwhile
+        raw = (original.repo / path).read_bytes()
+        if text_of(raw, path) == original.text[path]:
+            return raw
+    return original.files[path]
+
+
 def write_patch(original, changed, run):
     """result.patch, made in a repository of its own; tells whether the user's checkout would take it."""
     folder = run / "patch"
@@ -370,11 +381,13 @@ def write_patch(original, changed, run):
     git(folder, "init", "-q")
     for key, value in (("core.autocrlf", "false"), ("core.safecrlf", "false"), ("user.name", "slim"), ("user.email", "slim@localhost")):
         git(folder, "config", key, value)
-    for files in ({path: original.files[path] for path in changed}, changed):
+    before = {path: on_disk(original, path) for path in changed}
+    after = {path: shaped(text_of(raw, path), before[path]) for path, raw in changed.items()}
+    for files in (before, after):
         for path, raw in files.items():
             (folder / path).parent.mkdir(parents=True, exist_ok=True)
             (folder / path).write_bytes(raw)
-        if files is not changed:
+        if files is before:
             git(folder, "add", "-f", "-A")
             git(folder, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", "original")
     patch = run / "result.patch"
@@ -443,21 +456,44 @@ def carry_out(job, run, baseline_only, report):
 def survey(repo):
     """Print the production files with enough repeated code to be worth a rewrite, those that cost most reading first."""
     repo = Path(repo).resolve()
-    files = {}
+    files, mixed = {}, set()
     for path in git(repo, "ls-files", "-z").decode("utf-8", "replace").split("\0"):  # a name that is not UTF-8 is left out
         if worth.SOURCE.search(path) and not TEST_FILE.search(path) and (repo / path).is_file():
             text = (repo / path).read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
             text = worth.without_tests(text) if path.endswith(".rs") else text
-            if all("cfg" in found[0] for found in TEST_CODE.finditer(text)):  # a helper for tests does not make the file a test
-                files[path] = text
+            files[path] = text
+            if any("cfg" not in found[0] for found in TEST_CODE.finditer(text)):  # a helper for tests does not make the file a test
+                mixed.add(path)
     found = worth.survey(repo, files)
+    refused = [path for _, share, _, _, path in found if path in mixed and share >= worth.LITTLE]
+    found = [item for item in found if item[4] not in mixed]
     promising = [item for item in found if item[1] >= worth.LITTLE]
     print(f"{len(promising)} of {len(found)} files of {worth.SMALL} tokens or more repeat at least {worth.LITTLE:.0%} of their code"
           + ("." if promising else ": nothing here is worth a rewrite. The highest are"))
     print("repeated  tokens  changes in a year  file")
     for _, share, size, changes, path in promising or sorted(found, key=lambda item: -item[1])[:3]:
         print(f"{share:8.1%}  {size:6}  {changes:17}  {path}")
+    if refused:
+        print("These repeat as much, but hold tests among the code, so they are tests or a job would refuse them:", ", ".join(refused))
     return 0
+
+
+def finish(run, report):
+    """Write the report, delete the work folders, and add to the report what could not be deleted."""
+    if report["status"] not in ("accepted", "small_gain"):
+        (run / "result.patch").unlink(missing_ok=True)
+        report.pop("patch", None)
+    own = [run / name for name in ("proof", "work", "clean", "patch")]
+    if "views" in report:
+        own.append(Path(report.pop("views")))
+    for clean in (lambda folder: not folder.exists(), remove):  # the report first: whatever ends the clean-up must not cost the result
+        report["not_removed"] = [str(folder) for folder in own if not clean(folder)]
+        (run / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
+    if report["not_removed"]:
+        print("could not remove:", report["not_removed"])
+    if report.get("comments_to_check"):
+        print("a reader missed these comments, but that is not certain; look for them:", report["comments_to_check"])
+    print("report:", run / "report.json")
 
 
 def main():
@@ -488,16 +524,11 @@ def main():
     except (Exception, KeyboardInterrupt) as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
         report |= {"status": "error", "error": f"{type(error).__name__}: {error}"}
     if run:
-        own = [run / name for name in ("proof", "work", "clean", "patch")]
-        if "views" in report:
-            own.append(Path(report.pop("views")))
-        report["not_removed"] = [str(folder) for folder in own if not remove(folder)]
-        (run / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
-        if report["not_removed"]:
-            print("could not remove:", report["not_removed"])
-        if report.get("comments_to_check"):
-            print("a reader missed these, but they are no comments of the original word for word; look for them:", report["comments_to_check"])
-        print("report:", run / "report.json")
+        interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)  # deleting takes seconds
+        try:
+            finish(run, report)
+        finally:
+            signal.signal(signal.SIGINT, interrupt or signal.SIG_DFL)
     print("status:", report["status"], report.get("error", ""))
     return 0 if report["status"] in ("ready", "accepted") else 1
 
