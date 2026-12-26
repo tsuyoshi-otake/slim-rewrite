@@ -1,4 +1,4 @@
-"""Tests of slim-rewrite. Checks run in the real sandbox; the author is a function, so no test uses a model.
+"""Tests of slim-rewrite. Checks run in the real sandbox; author and readers are functions, so no test uses a model.
 
     python -m unittest discover -s tests          (or one class at a time, in parallel)
 """
@@ -7,16 +7,19 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import boundary
 import slim
+import worth
 
 CALC = '''def add(a, b):
     result = a + b
@@ -55,7 +58,9 @@ class Case(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         self.root = Path(holder.name).resolve()
         self.repo = self.root / "repo"
-        self.prompts, self.said = [], "done"
+        self.prompts, self.said, self.allowances = [], "done", []
+        self.reader_error = None
+        self.reader_prompts, self.reader_views, self.opinions = [], [], []  # the n-th reader answers with the n-th opinion, after that in favor of the rewrite
 
     def make(self, files, /, **job):
         for path, content in files.items():
@@ -64,12 +69,15 @@ class Case(unittest.TestCase):
         for arguments in (["init", "-q"], ["config", "core.autocrlf", "false"], ["add", "-A"],
                           ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]):
             subprocess.run(["git", "-C", str(self.repo), *arguments], check=True, capture_output=True)
-        self.job = {"repo": str(self.repo), "files": ["calc.py"], "timeout": 60, "knockouts": [ADD_BROKEN, LABEL_BROKEN],
+        self.job = {"repo": str(self.repo), "files": ["calc.py"], "timeout": 60, "anyway": True, "knockouts": [ADD_BROKEN, LABEL_BROKEN],
                     "checks": [{"run": ["python", "-B", "-m", "unittest", "test_calc"], "passed": r"Ran (\d+) tests"}]} | job
 
     def go(self, *writers, options=()):
         """Run the job; the n-th author call executes the n-th writer (the last one again when they run out)."""
         def author(agent, prompt, folder, model, budget, timeout):
+            self.allowances.append(budget)
+            if prompt.startswith("The folders A and B"):
+                return {"spent": 0.1, "text": self.read(prompt, Path(folder)), "error": self.reader_error, "events": []}
             self.prompts.append(prompt)
             self.seen = sorted(path.relative_to(folder).as_posix() for path in Path(folder).rglob("*") if path.is_file())
             writers[min(len(self.prompts), len(writers)) - 1](Path(folder))
@@ -83,6 +91,23 @@ class Case(unittest.TestCase):
         reports = list(runs.glob("*/report.json"))
         self.run_folder = reports[0].parent
         return json.loads(reports[0].read_text(encoding="utf-8"))
+
+    def read(self, prompt, folder):
+        """What a reader says: the whole file must be read for the one change, in both versions, unless its opinion differs."""
+        path = self.job["files"][0]
+        shown = {side: (folder / side / path).read_text(encoding="utf-8") for side in "AB"}
+        old = "A" if slim.text_of((self.repo / path).read_bytes(), path).startswith(shown["A"]) else "B"
+        new = "AB".replace(old, "")
+        self.reader_prompts.append((new, prompt))
+        self.reader_views.append((str(folder), shown, sorted((path.stat().st_mtime, path.relative_to(folder).as_posix())
+                                                             for path in folder.rglob("*") if path.is_file())))
+        opinion = {"better": "new", "read": 1, "edit": [f"{path}:1"], "lost": []} | (self.opinions.pop(0) if self.opinions else {})
+        lines = {side: shown[side].count("\n") for side in "AB"}
+        places = {old: {"read": [f"{path}:1-{lines[old]}"], "edit": [f"{path}:1"]},
+                  new: {"read": [f"{path}:1-{lines[new]}"] if opinion["read"] == 1 else opinion["read"], "edit": opinion["edit"]}}
+        return opinion.get("text") or "I read both.\n" + json.dumps({
+            "changes": [{"change": "another operation"} | places] * opinion.get("count", 3), "comments_only_in": {old: opinion["lost"], new: []},
+            "better": {"new": new, "old": old}.get(opinion["better"], "same"), "why": "because of \ud800" + opinion["better"]})
 
     def report_of(self, **job):
         self.make(self.files(), **job)
@@ -153,6 +178,290 @@ class Limits(Case):
         self.assertEqual(self.go(lambda folder: None)["status"], "no_gain")
 
 
+class Deciding(Case):
+    """A rewrite that passes every check is accepted only when it is worth having."""
+
+    def test_two_readers_in_opposite_order_decide_without_knowing_which_is_new(self):
+        report = self.report_of()
+        self.assertEqual(report["status"], "accepted", report)
+        self.assertEqual([new for new, _ in self.reader_prompts], ["B", "A"])
+        self.assertEqual(self.reader_prompts[0][1], self.reader_prompts[1][1])
+        self.assertEqual(report["irv"], [6 * worth.tokens(CALC), 6 * worth.tokens(SMALL)])
+        self.assertEqual(report["places"], [6, 6])
+        first, second = ((Path(folder).name, seen) for folder, _, seen in self.reader_views)
+        self.assertEqual((first[0], second[0]), ("1", "2"))  # the session can see its folder: a number tells nothing
+        for folder, *_ in self.reader_views:
+            self.assertNotRegex(folder, r"(?i)slim|rewrit|reader|repo|tokens")  # nor does the rest of the path tell what this is for
+            self.assertFalse(Path(folder).parent.parent.exists())
+        self.assertEqual((report["not_removed"], "views" in report), ([], False))
+        self.assertEqual(first[1], second[1])  # neither names nor time stamps differ when the versions change places
+        self.assertEqual([time for time, _ in first[1]], [0, 0])
+        for prompt in (self.prompts[0], self.reader_prompts[0][1]):
+            self.assertIn("   - x", prompt)  # the subject of the only commit
+
+    def test_the_versions_are_written_in_the_same_order_whichever_is_new(self):
+        written, write = [], Path.write_text
+        with mock.patch.object(Path, "write_text", lambda path, *rest, **more: (written.append(path.parts[-2]), write(path, *rest, **more))[1]):
+            for new in "AB":
+                with self.assertRaises(ValueError):
+                    worth.read_once(lambda *_: "", self.root / new, {"a.py": "old\n"}, {"a.py": "new\n"}, "", new)
+        self.assertEqual(written, ["A", "B"] * 2)
+        self.assertEqual([(self.root / new / side / "a.py").read_text() for new in "AB" for side in "AB"], ["new\n", "old\n", "old\n", "new\n"])
+
+    def test_an_objection_goes_to_the_author_once(self):
+        self.make(self.files())
+        self.opinions = [{"better": "old"}]
+        report = self.go(writes(SMALL + "\n\n"), writes(SMALL))
+        self.assertEqual((report["status"], len(report["rounds"]), len(self.reader_prompts)), ("accepted", 2, 3), report)
+        self.assertIn("because of ?old", self.prompts[1])  # half a character could not be sent
+        self.assertIn(CALC, self.prompts[1])
+
+    def test_no_patch_when_readers_object_again(self):
+        for better in ("old", "same"):
+            with self.subTest(better):
+                self.setUp()
+                self.opinions = [{"better": better}, {}, {"better": better}]
+                report = self.report_of()
+                self.assertEqual((report["status"], self.exit, len(self.prompts)), ("not_better", 1, 2), report)
+                self.assertFalse((self.run_folder / "result.patch").exists())
+
+    def test_a_preferred_version_that_does_not_need_less_reading_is_refused(self):
+        self.make(self.files())
+        everything = {"read": ["calc.py:1-99"]}
+        self.opinions = [everything] * 4
+        with mock.patch.object(worth, "volume", lambda files, ranges: 50):
+            report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], report["irv"]), ("not_better", [300, 300]), report)
+        self.assertIn("as much reading as before", self.prompts[1])
+
+    def test_a_rewrite_that_saves_little_reading_is_a_small_gain(self):
+        for after, status, code in ((91, "small_gain", 1), (90, "accepted", 0)):
+            with self.subTest(after):
+                self.setUp()
+                self.make(self.files())
+                with mock.patch.object(worth, "volume", lambda files, _: 100 if files["calc.py"] == CALC else after), \
+                        mock.patch.object(worth, "FEWER", 2):
+                    report = self.go(writes(SMALL))
+                self.assertEqual((report["status"], self.exit, report["patch_applies"], len(report["rounds"])), (status, code, True, 1), report)
+
+    def test_what_is_more_than_a_small_gain(self):
+        for irv, places, wanted in (((100, 90), (9, 9), True), ((100, 91), (9, 9), False), ((100, 99), (8, 6), True), ((100, 99), (10, 8), False),
+                                    ((100, 100), (8, 1), False), ((100, 90), (8, 9), True)):
+            with self.subTest(irv=irv, places=places):
+                self.assertEqual(worth.enough(irv, places), wanted)
+
+    def test_an_objection_in_the_last_allowed_round_ends_the_run(self):
+        self.opinions = [{"better": "old"}]
+        report = self.report_of(max_repairs=0)
+        self.assertEqual((report["status"], len(self.prompts)), ("not_better", 1), report)
+
+    def test_a_revision_starts_the_count_of_failures_anew(self):
+        broken = writes(SMALL.replace("a + b", "a * b"))
+        self.make(self.files())
+        self.opinions = [{"better": "old"}]
+        report = self.go(broken, broken, writes(SMALL), broken, broken, writes(SMALL))
+        self.assertEqual((report["status"], len(report["rounds"])), ("accepted", 6), report)
+
+    def test_withheld_tests_reach_neither_readers_nor_a_revision(self):
+        inline = "# --- tests\ndef check():\n    assert add(1, 1) == 2\n"
+        self.opinions = [{"better": "old"}]
+        self.make(self.files() | {"calc.py": CALC + inline}, tests_from="# --- tests")
+        report = self.go(writes(SMALL + "\n\n"), writes(SMALL))
+        self.assertEqual((report["status"], len(self.prompts), len(self.reader_views)), ("accepted", 2, 3), report)
+        for text in [*self.prompts, *(content for _, shown, _ in self.reader_views for content in shown.values())]:
+            self.assertNotIn("check()", text)
+
+    def test_a_lost_intent_is_an_objection_and_a_misquoted_one_is_not(self):
+        reason = "# Keep the brackets: the parser of the log needs them"
+        source = CALC.replace("    text = str", f"    {reason}\n    text = str")
+        for quoted, status, unsure in ((reason, "not_better", []), ("he brackets", "accepted", ["he brackets"])):
+            with self.subTest(quoted):
+                self.setUp()
+                self.opinions = [{"lost": [quoted]} for _ in range(4)]
+                self.make(self.files() | {"calc.py": source})
+                report = self.go(writes(SMALL))
+                self.assertEqual(report["status"], status)
+            self.assertEqual("comments_to_check" in report and report["comments_to_check"], unsure, quoted)
+        self.assertNotIn(reason, SMALL)
+
+    def test_what_is_a_lost_comment(self):
+        before = {"a.py": '"""Keep the order: the reader is old."""\nx = 1  # in ms\n'}
+        self.assertEqual(worth.lost(["Keep the order", "in ms", "x = 1"], before, {"a.py": "y = 1\n"}), (["Keep the order", "in ms"], ["x = 1"]))
+        self.assertEqual(worth.lost(["Keep the order", "in ms"], before, {"b.py": "# keep\n# in ms\n# Keep the\n# order\n"}), ([], []))
+        self.assertEqual(worth.lost(["#"], {"a.py": "x = 1\n"}, {"a.py": "x\n"}), ([], []))
+        for quote, gone, unsure in (("never written", [], ["never written"]), ("he order", [], ["he order"]), ("Keep the ord", [], ["Keep the ord"]),
+                                    ("# Keep the order:", ["# Keep the order:"], []), ("x" * 999, [], ["x" * 300])):
+            with self.subTest(quote):
+                self.assertEqual(worth.lost([quote], before, {"a.py": "y\n"}), (gone, unsure))
+
+    def test_an_unusable_answer_is_asked_for_again_once(self):
+        wrong = [{"text": "B is better"}, {"text": '{"changes": [], "comments_only_in": {"A": [], "B": []}, "better": "B", "why": ""}'}, {"read": ["other.py:1-2"]},
+                 {"read": []}, {"read": ["calc.py:7-1"]}, {"read": ["calc.py:500-600"]}, {"read": ["calc.py:0"]}, {"count": 2}, {"count": 4},
+                 {"edit": []}, {"edit": None}, {"edit": ["other.py:1"]}, {"edit": ["../../calc.py:1"]}, {"edit": ["calc.py:9-1"]}, {"edit": ["calc.py:999"]},
+                 {"edit": {"calc.py:1": 1}}, {"lost": "# text"}, {"lost": [{"comment": "# text"}]}]
+        self.make(self.files())
+        for number, bad in enumerate(wrong):
+            with self.subTest(bad):
+                self.opinions, self.reader_prompts = [bad], []
+                said = worth.compare(self.read, self.root / str(number), {"calc.py": CALC}, {"calc.py": SMALL}, "")
+                self.assertEqual((said["objections"], said["places"], len(self.reader_prompts)), ([], [6, 6], 3))
+        self.setUp()
+        self.opinions = wrong[:2]
+        report = self.report_of()
+        self.assertEqual((report["status"], len(self.reader_prompts)), ("error", 2), report)
+        self.assertIn("no usable answer", report["error"])
+        self.setUp()
+        self.reader_error = "rate_limit"
+        report = self.report_of()
+        self.assertEqual((report["status"], len(self.reader_prompts)), ("error", 2), report)
+        self.assertIn("rate_limit", report["error"])
+
+    def test_readers_spend_from_the_same_budget(self):
+        report = self.report_of(budget=0.2)
+        self.assertEqual((report["status"], report["spent"], len(self.reader_prompts)), ("budget_spent", 0.2, 1), report)
+        self.assertFalse((self.run_folder / "result.patch").exists())
+        self.assertEqual([round(allowance, 4) for allowance in self.allowances], [0.2, 0.1])  # each session may use what is left
+
+
+class Finding(Case):
+    """Where a rewrite could pay, before any model is used."""
+
+    COPIES = "".join(f"def rule_{name}(values):\n" + "".join(f"    if values['{key}'] < {number}:\n        raise ValueError('{key} {name}')\n"
+                     for number, key in enumerate("pqrs")) + "    return values\n\n\n" for name in ("one", "two", "three"))
+
+    def test_code_with_little_repetition_stops_before_anything_runs(self):
+        with mock.patch.object(boundary.Sandbox, "prove", lambda *_: self.fail("the sandbox was started")):
+            report = self.report_of(anyway=False)
+        self.assertEqual((report["status"], self.exit, self.prompts, report["repeated"]), ("little_to_gain", 1, [], 0), report)
+
+    def test_repeated_code_passes(self):
+        self.make(self.files() | {"calc.py": self.COPIES + CALC}, anyway=False)
+        self.assertEqual(self.go(options=["--baseline"])["status"], "ready")
+
+    def test_what_counts_as_repeated(self):
+        self.assertGreater(worth.repeated([("a.py", self.COPIES)]), 0.5)
+        self.assertEqual(worth.repeated([("a.py", CALC)]), 0)
+        once = self.COPIES[:self.COPIES.index("def rule_two")]
+        self.assertEqual(worth.repeated([("a.py", once)]), 0)
+        self.assertGreater(worth.repeated([("a.py", once), ("b.py", once)]), 0.4)
+        words = " ".join(f"word{number}" for number in range(40))
+        for path, comment in (("a.rs", f"// {words}\n"), ("a.ts", f"/* {words}\n*/"), ("a.py", f"# {words}\n"), ("a.ts", f'"https://{words}";')):
+            with self.subTest(path + comment[:3]):
+                self.assertEqual(worth.repeated([(path, comment + "x = 1;\n" + comment)]), 0)
+        self.assertGreater(worth.repeated([("a.rs", f"{words};" * 2)]), 0.4)
+        self.assertEqual(worth.repeated([("a.rs", "[" + "x, " * 25 + "]")]), 0)  # a run does not repeat itself
+        half, other = words.split()[:20], words.split()[20:]
+        self.assertEqual(worth.repeated([("a.rs", " ".join(half)), ("b.rs", " ".join(other)), ("c.rs", " ".join(half + other))]), 0)
+        for path, text in (("a.rs", "fn f<'a>(x: &'a str) { one(two) }"), ("a.py", '"""One\n\nmore words"""\nx = 1'), ("a.ts", "f('', 'a b')")):
+            kinds = [piece.lastgroup or piece[0] for piece in worth.pieces(path, text)]
+            self.assertEqual(kinds, {"a.rs": "fn f < ' a > ( x : & ' a str ) { one ( two ) }".split(), "a.py": ["string", "x", "=", "number"],
+                                     "a.ts": ["f", "(", "string", ",", "string", ")"]}[path])
+        kinds = [piece.lastgroup or piece[0] for piece in worth.pieces("a.rs", """if c == '"' || c == '\\'' { x }""")]
+        self.assertEqual(kinds, "if c = = string | | c = = string { x }".split())
+        for path, text in (("a.rs", "/* " * 100_000), ("a.rs", '"' + '\\"' * 100_000), ("a.ts", "'" + "\\'" * 100_000), ("a.py", 'x="' * 30_000)):
+            self.assertLess(len(list(worth.pieces(path, text))), 100_000)  # at once
+        lines = [f"call_{number}(first, second);\n" for number in range(12)] * 2
+        noted = "".join(f"{line}// note {number}\n" for number, line in enumerate(lines))
+        self.assertEqual(worth.repeated([("a.rs", noted)]), worth.repeated([("a.rs", "".join(lines))]))
+
+    def test_volume_counts_each_line_once_and_refuses_other_files(self):
+        files = {"src/a.py": "one two\nthree\nfour five six\n"}
+        self.assertEqual(worth.volume(files, ["src/a.py:1-2", "A/src/a.py:2", "src\\a.py:2-999999999"]), 6)
+        self.assertEqual(worth.volume(files, ["src/a.py:2"]), 1)
+        self.assertEqual(worth.volume({"A/a.py": "one two\n"}, ["A/a.py:1", "B/A/a.py:1"]), 2)  # a folder of the repository named A
+        for nothing in ([], ["src/a.py:4"]):  # line 4 is the empty one after the last line break
+            with self.subTest(nothing), self.assertRaises(ValueError):
+                worth.volume(files, nothing)
+        for place in ("src/b.py:1", "src/a.py", "../secret.txt:1-9", "src/a.py:3-2", "src/a.py:0", "src/a.py:9", "src/a.py:1-9999999999"):
+            with self.subTest(place), self.assertRaises(ValueError):
+                worth.volume(files, ["src/a.py:1", place])
+
+    def test_lines_that_touch_are_one_place_to_edit(self):
+        files = {"src/a.py": "1\n" * 9, "b.py": "1\n" * 9}
+        for ranges, count in ((["src/a.py:1"], 1), (["src/a.py:1"] * 4, 1), (["src/a.py:1", "src/a.py:2", "A/src/a.py:3-4"], 1), (["src/a.py:1", "src/a.py:3"], 2),
+                              (["src/a.py:1-9", "src/a.py:4"], 1), (["src/a.py:2", "b.py:3"], 2), (["src/a.py:10"], 1), ("src/a.py:2-4", 1)):
+            with self.subTest(ranges):
+                self.assertEqual(worth.places(files, ranges), count)
+
+    def test_the_history_is_that_of_the_files_alone(self):
+        stream, now = "", int(time.time())
+        for number, path in enumerate(["src/[id].py"] * 22 + ["test_secret.py", "src/i.py"]):
+            subject = f"{number} {path} " + "x" * 300
+            stream += (f"commit refs/heads/main\ncommitter t <t@localhost> {now + number} +0000\ndata {len(subject)}\n{subject}\n"
+                       f"M 100644 inline {path}\ndata 2\n{number:02}\n")
+        for arguments in (["init", "-q", "-b", "main"], ["fast-import", "--quiet"]):
+            subprocess.run(["git", "-C", str(self.root), *arguments], input=stream.encode(), check=True)
+        said = worth.history(self.root, ["src/[id].py"])
+        lines = said.splitlines()[1:]
+        self.assertEqual((len(lines), {len(line) for line in lines}), (20, {205}), said)
+        self.assertTrue(all("src/[id].py" in line for line in lines), said)  # neither a test nor src/i.py, which the name would match as a pattern
+
+    def test_an_answer_is_found_wherever_it_stands(self):
+        for text in ('{"changes": 1}', 'So:\n```json\n{ "better": "A",\n "changes": 1}\n```\nDone.', '{"changes": 2} no: {"changes": 1}',
+                     '{"x": ' * 50 + '{"changes": 1}'):
+            with self.subTest(text[:20]):
+                self.assertEqual(worth.answer(text)["changes"], 1)
+        for text in ("", "{", '{"better": "A"}', '{"changes": ' + "[" * 200_000):
+            with self.subTest(text[:20]), self.assertRaises(ValueError):
+                worth.answer(text)
+
+    def test_the_limit_for_repeated_code(self):
+        for share, status in ((0.2499, "little_to_gain"), (0.25, "ready")):
+            with self.subTest(share), mock.patch.object(worth, "repeated", lambda _: share):
+                self.setUp()
+                self.make(self.files(), anyway=False)
+                self.assertEqual(self.go(options=["--baseline"])["status"], status)
+
+    def test_repetition_outside_the_code_that_may_be_rewritten_does_not_count(self):
+        self.make(self.files() | {"loose.py": self.COPIES + LOOSE}, anyway=False, files=["calc.py", "loose.py"])
+        self.assertEqual(self.go()["status"], "little_to_gain")  # no knockout protects loose.py
+        self.assertEqual(self.prompts, [])
+        self.setUp()
+        self.make(self.files() | {"calc.py": CALC + "# --- tests\n" + self.COPIES}, anyway=False, tests_from="# --- tests")
+        self.assertEqual(self.go()["status"], "little_to_gain")
+
+    def survey(self, files, folder=""):
+        self.make(files)
+        out = io.TextIOWrapper(io.BytesIO(), "utf-8")
+        with mock.patch.object(sys, "argv", ["slim.py", str(self.repo / folder), "--survey"]), contextlib.redirect_stdout(out):
+            self.assertEqual(slim.main(), 0)
+        out.flush()
+        return out.buffer.getvalue().decode()
+
+    def test_the_survey_puts_code_that_changes_often_first(self):
+        big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(6))
+        with mock.patch.object(worth, "log", lambda *_: "small.py\n" * 9 + "big.py\nother.py\n"):
+            found = worth.survey(self.root, {"never.py": big, "big.py": big, "small.py": big[:len(big) // 2]})
+        self.assertEqual([(changes, path) for *_, changes, path in found], [(9, "small.py"), (1, "big.py"), (0, "never.py")])
+
+    def test_the_survey_names_repeated_production_code_only(self):
+        big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(3))
+        plain = "".join(f"value_{number} = call_{number}(value_{number + 1}, other_{number})\n" for number in range(120))
+        said = self.survey({"big.py": big, "tests/test_big.py": big, "small.py": self.COPIES[:300], "plain.py": plain, "notes.md": big})
+        self.assertIn("1 of 2 files", said)
+        self.assertRegex(said, r"(?m)%  +\d+  +1  big\.py\r?$")
+        self.assertNotIn("test_big", said)
+        self.setUp()
+        many = {f"src/{number} 日本.py": big for number in range(20)}
+        said = self.survey(many | {
+            "src/lib.rs": "fn plain() {}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n" + big.replace("\ndef", "\n def") + "}\n" + plain,
+            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nmod fuzz;\n" + big, "src/min.js": big * 300}, "src")
+        self.assertEqual(len(re.findall(r"(?m)%  +\d+  +1  \d+ 日本\.py\r?$", said)), 20, said)
+        self.assertRegex(said, r"(?m)%  +\d+  +1  early\.rs\r?$")  # the attribute does not end the production code
+        self.assertIn("21 of 22 files", said)  # lib.rs counts, without the repetition in its tests
+        self.assertNotIn("lib.rs", said)
+        self.assertNotIn("min.js", said)
+        self.setUp()
+        self.assertIn("nothing here is worth a rewrite", self.survey({"plain.py": plain}))
+        self.setUp()
+        with mock.patch.object(worth, "survey", lambda *_: [(9 - number, share, 700, 1, f"{share}.py") for number, share in enumerate((0.05, 0.1, 0.2, 0.15))]):
+            self.assertEqual(re.findall(r"0\.\d+(?=\.py)", self.survey({"plain.py": plain})), ["0.2", "0.15", "0.1"])
+        with mock.patch.object(sys, "argv", ["slim.py", str(self.root), "--survey"]), contextlib.redirect_stdout(io.StringIO()) as out:
+            out.reconfigure = lambda **_: None
+            self.assertEqual(slim.main(), 1)  # no repository
+        self.assertIn("status: error git ls-files", out.getvalue())
+
+
 class Protecting(Case):
     def test_excludes_files_whose_damage_no_check_notices(self):
         self.make(self.files(), files=["calc.py", "loose.py"], knockouts=[ADD_BROKEN, LABEL_BROKEN, LOOSE_BROKEN])
@@ -180,7 +489,7 @@ class Protecting(Case):
             writes(SMALL)(folder)
         report = self.go(look)
         self.assertEqual((report["status"], lent), ("accepted", [CALC]), report)
-        self.assertEqual((report["tokens_before"], report["tokens_after"]), (slim.tokens([CALC]), slim.tokens([SMALL])))
+        self.assertEqual((report["tokens_before"], report["tokens_after"]), (worth.tokens(CALC), worth.tokens(SMALL)))
         subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
         self.assertEqual((self.repo / "calc.py").read_text(), SMALL + inline)
 
@@ -301,11 +610,12 @@ class Refusing(Case):
         self.expect_error("look like tests", files=["*.py"])
 
     def test_test_code_under_a_production_name(self):
-        for name, text in (("AppSpec.py", "import unittest\n"), ("lib.rs", "fn a() {}\n    #[cfg(test)]\nmod t {}\n"), ("b.rs", "#[tokio::test]\n"),
+        for name, text in (("AppSpec.py", "import unittest\n"), ("lib.rs", "fn a() {}\n    #[cfg(test)]\nmod t {}\n"), ("c.rs", "#[cfg(test)]\nfn helper() {}\n"), ("b.rs", "#[tokio::test]\n"),
                            ("A.cs", "  [TestMethod] public void X()\n"), ("B.cs", "[Fact]\n"), ("a.ts", "describe('x', () => {})\n"),
                            ("a.cpp", "TEST_F(Suite, Name) {\n")):
             self.assertTrue(slim.TEST_CODE.search(text), name)
-        for text in ("latest = test(1)\n", "[TestableAttribute]\n", "# import unittest\n", "audit('x')\n", "bool TESTING(int);\n"):
+        for text in ("latest = test(1)\n", "[TestableAttribute]\n", "# import unittest\n", "audit('x')\n", "bool TESTING(int);\n",
+                     "#[cfg(test)]\nuse a::b;\n", "#[cfg(test)]\npub(crate) use a::b;\n", "#[cfg(test)]\nmod fuzz;\n"):
             self.assertFalse(slim.TEST_CODE.search(text), text)
         self.assertTrue(slim.TEST_FILE.search("src/FooTests.cs") and slim.TEST_FILE.search("a/FooTest.java"))
         self.assertFalse(slim.TEST_FILE.search("src/latest.py") or slim.TEST_FILE.search("src/JobSpec.cs"))

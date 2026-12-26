@@ -1,4 +1,4 @@
 interface:
   display_name: "Slim Rewrite"
-  short_description: "Rewrite code smaller, accepted only on the original's checks"
-  default_prompt: "Use $slim-rewrite to rewrite the files I name into less code without changing behavior."
+  short_description: "Rewrite repeated code so the next change needs less reading"
+  default_prompt: "Use $slim-rewrite to find files that repeat the same rule, and rewrite them so that the next change needs less reading, without changing behavior."

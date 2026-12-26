@@ -1,10 +1,12 @@
-"""Rewrite selected files of a Git repository into less code, and accept the result only on the original's own checks.
+"""Rewrite selected files of a Git repository so that the next change needs less reading, and accept the result only when the
+original's own checks pass and two readers, who do not know which version is new, prefer it.
 
-    python slim.py JOB.json --baseline   validate the job: isolation, original checks, knockouts (almost no model use)
+    python slim.py REPO --survey         where a rewrite could pay (no model use)
+    python slim.py JOB.json --baseline   validate the job: isolation, original checks, knockouts (no model use)
     python slim.py JOB.json              the same, then the rewrite; writes result.patch when everything passed
 
 The job file is described in ../SKILL.md. The repository is only read. The exit status is 0 for "ready" and
-"accepted" and 1 for every other final status, which report.json explains.
+"accepted" and 1 for every other final status, which report.json explains. Only "accepted" and "small_gain" have a patch.
 """
 import argparse
 import codecs
@@ -20,29 +22,41 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 import boundary
+import worth
 
 TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)test_|[._-](test|spec)s?\.|(?-i:[a-z0-9]Tests?\.)", re.I)
-TEST_CODE = re.compile(r"""^\s*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\[(?:\w+::)*test\b|\#\[cfg\(test\)\]|@Test\b
+TEST_CODE = re.compile(r"""^\s*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\[(?:\w+::)*test\b|@Test\b
+    |\#\[cfg\(test\)\](?!\s*(?:pub(?:\([^)\n]*\))?\s+)?(?:use\b|mod\s+\w+\s*;))
     |\[(?:STA)?(?:Test|TestMethod|TestClass|TestFixture|TestCase|Fact|Theory)\b|TEST(?:_[A-Z]+)?\s*\(
     |(?:describe|it|test)(?:\.\w+)*\(\s*['"`])""", re.M | re.X)
+# a test module of a Rust file, up to the bracket at the start of a line that ends it; the attribute alone can also mark a `use` at the top
+RUST_TESTS = re.compile(r"^#\[cfg\(test\)\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)\n]*\))?\s+)?mod\s+\w+\s*\{.*?(?:^\}|\Z)", re.M | re.S)
 DEFAULTS = {"build": [], "setup": [], "context": [], "accept_gaps": [], "read": [], "env": {}, "tests_from": None,
-            "agent": "claude", "model": None, "budget": None, "max_repairs": 6, "timeout": 600, "author_timeout": 1800}
+            "anyway": False, "agent": "claude", "model": None, "budget": None, "max_repairs": 6, "timeout": 600, "author_timeout": 1800}
 REQUIRED = ("repo", "files", "checks", "knockouts")
 BUILD_FAILED = 10 ** 6  # a score worse than any number of failing tests
 STALL = 3
-RULES = """You rewrite production code into a smaller implementation with the same behavior. Edit these files in place:
+RULES = """You rewrite production code so that the next change to it needs less reading and fewer edits. Edit these files in place:
 {files}
 {context}
 Obligations, in this order:
 1. Keep behavior: public names and signatures, defaults, accepted inputs, outputs, error types and messages, validation,
    logging, side effects and their order, resource release, thread affinity, and resistance to bad input.
-2. Then reduce code: merge duplicated logic, remove dead code and wrappers with one caller, use the standard library and
-   the platform, prefer plain data and functions. Clear code, not minified code: keep descriptive names and the file's
-   formatting style. Do not move logic into data files, invent a configuration language, or add a dependency.
-Keep license headers, type annotations, and comments that state a reason, a unit or a safety condition.
+2. Then lower the Issue Reading Volume (IRV): the code that somebody must read to understand one change, make it and check it.
+   Think of the changes that are likely to come next. {history}
+   Where one rule is written several times and all copies would have to change together, state it once. Remove dead code and
+   wrappers that add nothing. Use the standard library and the platform.
+3. Do not buy shorter code with harder code. A new helper must replace repetition, and its name must tell all that it does. Add no
+   helper that returns a function or takes one, unless the language's usual idiom asks for it, no parameter that only one caller
+   needs, and nothing that joins things which change for different reasons. Do not dissolve a function or a constant whose name
+   explains something. Where the code is already direct, leave it as it is: few changes, or none, are a good result.
+Comments: keep every one that states a design idea, a purpose, a reason, a unit or a safety condition, and take it along when its code
+moves. Remove those that only repeat what the code says, and code that is commented out. Keep license headers and type annotations.
+Keep the file's formatting style. Do not move logic into data files, invent a configuration language, or add a dependency.
 You see no tests and need not run anything; a separate verifier runs the original's checks. Never write code that detects
 tests or special-cases inputs. New files are ignored, and no file may be deleted.{withheld}
 This task is complete in itself: skip any general process rules you were given, such as issues, memory files or commits.
@@ -51,6 +65,10 @@ Finish with one short paragraph: what you simplified, and any behavior you are u
 
 class JobError(RuntimeError):
     """The job cannot be carried out as written."""
+
+
+class BudgetSpent(RuntimeError):
+    """No further model session may start."""
 
 
 def git(repo, *arguments):
@@ -73,11 +91,6 @@ def load(path):
     if job["budget"] <= 0:
         raise JobError("job file: budget must be more than 0")
     return job
-
-
-def tokens(texts):
-    """An approximate size that formatting does not change: words, numbers and single symbols."""
-    return sum(len(re.findall(r"\w+|[^\w\s]", text)) for text in texts)
 
 
 def text_of(raw, path):
@@ -259,46 +272,84 @@ class Verifier:
         return results
 
 
+class Sessions:
+    """Every model session of a run, authors and readers, within the one budget."""
+
+    def __init__(self, job, report):
+        self.job, self.report = job, report
+
+    def ask(self, prompt, folder):
+        left = self.job["budget"] - self.report["spent"]
+        if left < self.job["budget"] / 100:
+            raise BudgetSpent
+        session = boundary.author(self.job["agent"], prompt, folder, self.job["model"], left, self.job["author_timeout"])
+        self.report["spent"] = round(self.report["spent"] + session["spent"], 4)
+        return session
+
+
 def rewrite(job, original, verifier, sandbox, eligible, run, report):
-    """Author and repair until a candidate is accepted: the changed files, or None with the reason in report["status"]."""
-    workspace = run / "author"
+    """Author, repair and revise until a candidate is accepted: the changed files, or None with the reason in report["status"]."""
+    workspace, sessions = run / "author", Sessions(job, report)
     lent = {path: original.split(path) for path in eligible}
     others = [path for path in original.production + original.context if path not in eligible]
     for path in [*eligible, *others]:
         (workspace / path).parent.mkdir(parents=True, exist_ok=True)
         (workspace / path).write_bytes(shaped(original.split(path)[0], original.files[path]))
+    expected = worth.history(original.repo, eligible)
+    # the readers can see where they are, so the path must not say what this run is for: a shorter version would be the new one
+    views = Path(tempfile.mkdtemp(prefix="versions-")).resolve()
+    report["views"] = str(views)
+
+    def reader(prompt, folder):
+        session = sessions.ask(prompt, folder)
+        if session["error"]:
+            raise ValueError(f"the session ended with {session['error']}")
+        return session["text"]
     task = RULES.format(
-        files="\n".join("- " + path for path in eligible),
+        files="\n".join("- " + path for path in eligible), history=expected,
         context="These are for reading only; changes to them are ignored:\n" + "\n".join("- " + path for path in others) if others else "",
         withheld=" The end of some files is withheld: it uses the file's private names, so keep those too." if any(
             tail for _, tail in lent.values()) else "")
-    prompt, best, stalled = task, None, 0
+    prompt, best, stalled, revised = task, None, 0, False
     for attempt in range(1 + job["max_repairs"]):
-        left = job["budget"] - report["spent"]
-        if left < job["budget"] / 100:
-            report["status"] = "budget_spent"
-            return None
-        session = boundary.author(job["agent"], prompt, workspace, job["model"], left, job["author_timeout"])
-        report["spent"] = round(report["spent"] + session["spent"], 4)
+        session = sessions.ask(prompt, workspace)
         if session["error"] and attempt == 0 and not session["spent"]:
             raise JobError(f"The author session did not run: {session['error']}")
-        changed, heads = {}, []
+        changed, heads = {}, {}
         for path, (_, tail) in lent.items():
             source = within(workspace, path)  # an author with a shell may have put a link here
-            head = text_of(source.read_bytes(), path) if source.is_file() else ""
-            heads.append(head)
+            heads[path] = head = text_of(source.read_bytes(), path) if source.is_file() else ""
             text = head + ("\n" if tail and head and not head.endswith("\n") else "") + tail
             if text != original.text[path]:
                 changed[path] = shaped(text, original.files[path])
         score, findings = verifier.judge(sandbox, changed) if changed else (0, [])
-        size = tokens(heads)
-        report["rounds"].append({"score": score, "tokens": size, "spent": session["spent"], "author": session["text"][-1500:],
-                                 "error": session["error"], "findings": findings})
+        size = sum(map(worth.tokens, heads.values()))
+        facts = {"score": score, "tokens": size, "spent": session["spent"], "author": session["text"][-1500:],
+                 "error": session["error"], "findings": findings}
+        report["rounds"].append(facts)
         print(f"round {attempt + 1}: {'passed' if not score else 'failed'}, {size} tokens, spent {report['spent']} {job['unit']}", flush=True)
         if not score:
             report["tokens_after"] = size
-            report["status"] = "accepted" if size < report["tokens_before"] else "no_gain"
-            return changed if report["status"] == "accepted" else None
+            if size >= report["tokens_before"]:
+                report["status"] = "no_gain"
+                return None
+            facts["readers"] = readers = worth.compare(reader, views / str(attempt + 1), {path: head for path, (head, _) in lent.items()}, heads, expected)
+            report |= {"irv": readers["irv"], "places": readers["places"],
+                       "comments_to_check": sorted({quote for opinion in readers["opinions"] for quote in opinion["unconfirmed"]})}
+            print(f"  readers: IRV {' -> '.join(map(str, readers['irv']))}, places to edit {' -> '.join(map(str, readers['places']))}, objections: {readers['objections'] or 'none'}", flush=True)
+            if not readers["objections"]:
+                report["status"] = "accepted" if worth.enough(readers["irv"], readers["places"]) else "small_gain"
+                return changed
+            if revised or attempt == job["max_repairs"]:
+                report["status"] = "not_better"
+                return None
+            revised, best, stalled = True, None, 0
+            prompt = (task + "\n\nThe files hold your previous attempt. It behaves like the original, but somebody who read both, without "
+                      "knowing which is new, objects as below. Take back what that is about, to the original code where that was more "
+                      "direct, and keep the rest. If little remains that is really better, that is a good result.\n\n"
+                      + "\n".join(readers["objections"]) + "\n\nThe original:\n\n"
+                      + "\n\n".join(f"--- {path}\n{head}" for path, (head, _) in lent.items()))
+            continue
         stalled = 0 if best is None or score < best else stalled + 1
         best = score if best is None else min(best, score)
         if stalled == STALL:
@@ -334,12 +385,25 @@ def write_patch(original, changed, run):
         return False
 
 
+def little_to_gain(job, original, paths, report):
+    """Whether these files repeat too little code to be worth a rewrite; then that is the status."""
+    share = worth.repeated((path, original.split(path)[0]) for path in paths)
+    report["repeated"] = round(share, 3)
+    print(f"{share:.1%} of the code repeats earlier code", flush=True)
+    if share >= worth.LITTLE or job["anyway"]:
+        return False
+    report["status"] = "little_to_gain"
+    return True
+
+
 def carry_out(job, run, baseline_only, report):
     original = Original(job)
     report |= {"commit": original.commit, "repo": str(original.repo), "agent": job["agent"], "unit": job["unit"]}
     if original.left_out:
         report["left_out"] = original.left_out
         print(f"not in the check tree, because of export-ignore or as a submodule: {original.left_out}", flush=True)
+    if little_to_gain(job, original, original.production, report):  # before anything runs
+        return
     boundary.Sandbox.prove(run / "proof")
     if not baseline_only:
         report["spent"] = boundary.prove_author(job["agent"], run / "proof", run.parent / f"author-boundary-{job['agent']}.sha256")
@@ -353,14 +417,19 @@ def carry_out(job, run, baseline_only, report):
     unnoticed = {item["file"] for item in results if not item["noticed"]} - set(job["accept_gaps"])
     eligible = [path for path in original.production if path in {item["file"] for item in results} and path not in unnoticed]
     report["not_rewritten"] = [path for path in original.production if path not in eligible]
-    report["tokens_before"] = tokens(original.split(path)[0] for path in eligible)
+    report["tokens_before"] = sum(worth.tokens(original.split(path)[0]) for path in eligible)
     print(f"{sum(item['noticed'] for item in results)} of {len(results)} knockouts noticed; eligible: {eligible}", flush=True)
     if not eligible:
         report["status"] = "nothing_protected"
+    elif little_to_gain(job, original, eligible, report):
+        return  # what repeats is in files that may not be rewritten
     elif baseline_only:
         report["status"] = "ready"
     else:
-        changed = rewrite(job, original, verifier, sandbox, eligible, run, report)
+        try:
+            changed = rewrite(job, original, verifier, sandbox, eligible, run, report)
+        except BudgetSpent:
+            changed, report["status"] = None, "budget_spent"
         if changed:  # candidate code could write in the working tree, so acceptance needs one it never touched
             score, findings = verifier.judge(verifier.prepare("clean"), changed)
             if score:
@@ -369,13 +438,38 @@ def carry_out(job, run, baseline_only, report):
                 report |= {"patch_applies": write_patch(original, changed, run), "patch": str(run / "result.patch")}
 
 
+def survey(repo):
+    """Print the production files with enough repeated code to be worth a rewrite, those that cost most reading first."""
+    repo = Path(repo).resolve()
+    files = {}
+    for path in git(repo, "ls-files", "-z").decode("utf-8").split("\0"):
+        if worth.SOURCE.search(path) and not TEST_FILE.search(path) and (repo / path).is_file():
+            text = (repo / path).read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+            files[path] = RUST_TESTS.sub("", text) if path.endswith(".rs") else text
+    found = worth.survey(repo, files)
+    promising = [item for item in found if item[1] >= worth.LITTLE]
+    print(f"{len(promising)} of {len(found)} files of {worth.SMALL} tokens or more repeat at least {worth.LITTLE:.0%} of their code"
+          + ("." if promising else ": nothing here is worth a rewrite. The highest are"))
+    print("repeated  tokens  changes in a year  file")
+    for _, share, size, changes, path in promising or sorted(found, key=lambda item: -item[1])[:3]:
+        print(f"{share:8.1%}  {size:6}  {changes:17}  {path}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("job")
+    parser.add_argument("job", help="the job file, or with --survey the repository")
+    parser.add_argument("--survey", action="store_true", help="only list the files where a rewrite could pay")
     parser.add_argument("--baseline", action="store_true", help="stop before the rewrite")
     parser.add_argument("--runs", default=str(Path.home() / "tmp/slim-rewrite"), help="where run folders are made")
     options = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
+    if options.survey:
+        try:
+            return survey(options.job)
+        except JobError as error:
+            print("status: error", error)
+            return 1
     report = {"status": "error", "spent": 0, "rounds": []}
     run = None
     try:
@@ -390,10 +484,15 @@ def main():
     except Exception as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
         report |= {"status": "error", "error": f"{type(error).__name__}: {error}"}
     if run:
-        report["not_removed"] = [str(run / name) for name in ("proof", "work", "clean", "patch") if not remove(run / name)]
+        own = [run / name for name in ("proof", "work", "clean", "patch")]
+        if "views" in report:
+            own.append(Path(report.pop("views")))
+        report["not_removed"] = [str(folder) for folder in own if not remove(folder)]
         (run / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8", errors="backslashreplace")
         if report["not_removed"]:
             print("could not remove:", report["not_removed"])
+        if report.get("comments_to_check"):
+            print("a reader missed these, but they are no comments of the original word for word; look for them:", report["comments_to_check"])
         print("report:", run / "report.json")
     print("status:", report["status"], report.get("error", ""))
     return 0 if report["status"] in ("ready", "accepted") else 1
