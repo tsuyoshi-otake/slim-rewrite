@@ -22,6 +22,7 @@ CHANGES = 3  # how many likely changes a reader works through
 SLASHES = r"/\*.*?(?:\*/|\Z)|//[^\n]*"
 # a string without its closing quote ends with the line: looking for the quote from every new start would take quadratic time
 DOUBLE, SINGLE, BACKTICK = r'"(?:\\.|[^"\\\n])*"?', r"'(?:\\.|[^'\\\n])*'?", r"`(?:\\.|[^`\\])*(?:`|\Z)"
+MANY_LINES = r'"(?:\\.|[^"\\])*(?:"|\Z)|\b[bc]?r(?P<hashes>\#*)".*?(?:"(?P=hashes)|\Z)'
 CHARACTER = r"'(?:\\.[^'\n]{0,8}|[^'\\\n])'"  # may be a quote, '"', which starts no string
 PYTHON = r'''"{3}.*?(?:"{3}|\Z)|'{3}.*?(?:'{3}|\Z)'''
 
@@ -33,7 +34,8 @@ def words(strings, comments):
 
 # a single quote starts a string in these only; elsewhere it is around a character, or starts a Rust lifetime
 WORDS = {"py": words(f"{PYTHON}|{DOUBLE}|{SINGLE}", r"\#[^\n]*")} | dict.fromkeys(
-    ("js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"), words(f"{DOUBLE}|{SINGLE}|{BACKTICK}", SLASHES))
+    ("js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"), words(f"{DOUBLE}|{SINGLE}|{BACKTICK}", SLASHES)) | {
+    "rs": words(f"{MANY_LINES}|{CHARACTER}", SLASHES)}
 OTHER_WORDS = words(f"{DOUBLE}|{CHARACTER}", SLASHES)
 READER = """The folders A and B hold the same source files, written in two ways. Tests have shown the same behavior for both.
 Measure the Issue Reading Volume (IRV) of each: the code that somebody who does not know these files must read to understand one
@@ -68,6 +70,35 @@ def tokens(text):
 def pieces(path, text):
     """The words, symbols, numbers, strings and comments of a source file, as matches with that kind in `lastgroup`."""
     return WORDS.get(path.rpartition(".")[2].lower(), OTHER_WORDS).finditer(text)
+
+
+def without_tests(text):
+    """Rust source without its test modules. Other items under a test attribute stay: most are a `use` or a `mod x;` near the top."""
+    parts = [piece for piece in pieces("x.rs", text) if piece.lastgroup != "comment"]
+    code = [piece[0] for piece in parts]
+
+    def end(at):  # the place after the bracket that closes the one at `at`
+        depth = 0
+        for at in range(at, len(code)):
+            depth += (code[at] in "([{") - (code[at] in ")]}")
+            if not depth:
+                break
+        return at + 1
+    kept, done, at = [], 0, 0
+    while at < len(code):
+        start, test = at, False
+        while code[at:at + 2] == ["#", "["]:
+            after = end(at + 1)
+            test = test or bool(re.match(r"\[ cfg \( (all \( ([^()]* , )?)?test [,)]", " ".join(code[at + 1:after])))
+            at = after
+        if test and code[at:at + 1] == ["pub"]:
+            at = end(at + 1) if code[at + 1:at + 2] == ["("] else at + 1
+        if test and code[at:at + 1] == ["mod"] and code[at + 2:at + 3] == ["{"]:
+            at = end(at + 2)
+            kept.append(text[done:parts[start].start()])
+            done = parts[at - 1].end()
+        at = max(at, start + 1)
+    return "".join(kept) + text[done:]
 
 
 def repeated(sources):
@@ -115,8 +146,10 @@ def history(repo, paths):
 def named(files, ranges):
     """The lines that ranges such as `src/x.ts:10-42` name, as {path: numbers}. ValueError when there are none, or when one is not a place
     in `files`: an answer that cannot be right must not count as little work."""
-    lines = {}
-    for item in ranges if isinstance(ranges, list) else [ranges]:
+    lines, ranges = {}, ranges if isinstance(ranges, list) else [ranges]
+    if len(ranges) > 1000:
+        raise ValueError("too many places")
+    for item in ranges:
         found = re.fullmatch(r"(.+?):(\d{1,9})(?:-(\d{1,9}))?", str(item).strip().replace("\\", "/"))
         path = found and (found[1] if found[1] in files else re.sub(r"^[AB]/", "", found[1]))
         if path not in files:
@@ -151,6 +184,7 @@ def answer(text):
     for found in reversed(list(re.finditer(r'\{\s*"', text))[-100:]):
         try:
             said = json.JSONDecoder().raw_decode(text[found.start():])[0]
+            said = json.loads(json.dumps(said, ensure_ascii=False).encode("utf-8", "replace"))  # half a character could not be sent on
         except (ValueError, RecursionError):
             continue
         if "changes" in said:
@@ -159,17 +193,14 @@ def answer(text):
 
 
 def lost(quotes, before, after):
-    """Quotes that stand nowhere in `after`: those from comments of `before`, and those that are not found there either. A reader can
+    """Quotes that are in no comment of `after`: those from comments of `before`, and those that are not found there either. A reader can
     misquote, and can take code for a comment, so only the first are an objection; somebody has to look at the others."""
     def squeezed(texts):
         return f" {re.sub(r'\W+', ' ', ' '.join(texts)).strip()} "
-    if not isinstance(quotes, list):  # what is in it must be text, or joining it fails
-        raise ValueError("the comments are not a list of quotes")
-    comments = squeezed(piece[0] for path, text in before.items() for piece in pieces(path, text)
-                        if piece.lastgroup == "comment" or piece[0].startswith(('"""', "'''")))
-    remaining = squeezed(after.values())
-    gone = [quote for quote in quotes if len(squeezed([quote])) > 2 and squeezed([quote]) not in remaining]
-    return [quote for quote in gone if squeezed([quote]) in comments], [quote[:300] for quote in gone if squeezed([quote]) not in comments]
+    old, new = (squeezed(piece[0] for path, text in files.items() for piece in pieces(path, text)
+                         if piece.lastgroup == "comment" or piece[0].startswith(('"""', "'''"))) for files in (before, after))
+    gone = [quote for quote in quotes if len(squeezed([quote])) > 2 and squeezed([quote]) not in new]
+    return [quote for quote in gone if squeezed([quote]) in old], [quote[:300] for quote in gone if squeezed([quote]) not in old]
 
 
 def read_once(ask, folder, before, after, expected, new):
@@ -190,9 +221,11 @@ def read_once(ask, folder, before, after, expected, new):
         changes = [{"change": str(item["change"])[:200],
                     "read": [volume(before, item[old]["read"]), volume(after, item[new]["read"])],
                     "places": [places(before, item[old]["edit"]), places(after, item[new]["edit"])]} for item in said["changes"]]
-        gone, unconfirmed = lost(said["comments_only_in"][old], before, after)
-        return {"prefers": {old: "original", new: "rewrite"}.get(said["better"], "neither"), "changes": changes, "lost": gone,
-                "unconfirmed": unconfirmed, "why": str(said["why"])[:600].encode("utf-8", "replace").decode()}
+        quotes = said["comments_only_in"][old]
+        if not isinstance(quotes, list) or not all(isinstance(quote, str) for quote in quotes):
+            raise ValueError("the comments are not a list of quotes")
+        return {"prefers": {old: "original", new: "rewrite"}.get(said["better"], "neither"), "changes": changes, "quotes": quotes,
+                "why": str(said["why"])[:600]}
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"incomplete: {error!r}") from None
 
@@ -202,9 +235,10 @@ def enough(irv, edits):
     return irv[1] <= irv[0] * (1 - ENOUGH) or (irv[1] < irv[0] and edits[1] <= edits[0] * (1 - FEWER))
 
 
-def compare(ask, folder, before, after, expected):
+def compare(ask, folder, before, after, expected, quotes=()):
     """Two readers see both versions in opposite order and are not told which is new; what they list to read depends on the order
-    (measured), so only the sum counts. Returns the opinions, the IRV of both versions, the places to edit, and the objections: none means worth having."""
+    (measured), so only the sum counts. `quotes` are the comments that readers of an earlier attempt missed: a new reader may overlook them.
+    Returns the opinions, the IRV of both versions, the places to edit, and the objections: none means worth having."""
     opinions, sessions = [], 0
     for new in "BA":
         for attempt in (1, 2):
@@ -223,5 +257,7 @@ def compare(ask, folder, before, after, expected):
     objections += [f"A reader sees no difference that matters: {opinion['why']}" for opinion in opinions if opinion["prefers"] == "neither"]
     if not objections and irv[1] >= irv[0]:
         objections.append(f"The likely next changes need as much reading as before or more ({irv[0]} -> {irv[1]} tokens).")
-    objections += sorted({f"This comment states an intent and is gone: {comment}" for opinion in opinions for comment in opinion["lost"]})
-    return {"irv": irv, "places": edits, "opinions": opinions, "objections": objections}
+    quotes = sorted({*quotes, *(quote for opinion in opinions for quote in opinion["quotes"])})
+    gone, unconfirmed = lost(quotes, before, after)
+    objections += [f"This comment states an intent and is gone: {comment}" for comment in gone]
+    return {"irv": irv, "places": edits, "opinions": opinions, "objections": objections, "quotes": quotes, "unconfirmed": unconfirmed}

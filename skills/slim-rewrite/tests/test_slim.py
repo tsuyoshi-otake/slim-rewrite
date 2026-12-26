@@ -35,6 +35,7 @@ def label(value):
     return text
 '''
 SMALL = 'def add(a, b):\n    return a + b\n\n\ndef label(value):\n    return f"<{value}>"\n'
+SMALL_TOO = SMALL.replace("value", "item")
 LOOSE = 'def untested(value):\n    doubled = value * 2\n    return doubled\n'
 TESTS = '''import unittest
 import calc, loose
@@ -107,7 +108,7 @@ class Case(unittest.TestCase):
                   new: {"read": [f"{path}:1-{lines[new]}"] if opinion["read"] == 1 else opinion["read"], "edit": opinion["edit"]}}
         return opinion.get("text") or "I read both.\n" + json.dumps({
             "changes": [{"change": "another operation"} | places] * opinion.get("count", 3), "comments_only_in": {old: opinion["lost"], new: []},
-            "better": {"new": new, "old": old}.get(opinion["better"], "same"), "why": "because of \ud800" + opinion["better"]})
+            "better": {"new": new, "old": old}.get(opinion["better"], opinion["better"]), "why": "because of \ud800" + opinion["better"]})
 
     def report_of(self, **job):
         self.make(self.files(), **job)
@@ -211,7 +212,7 @@ class Deciding(Case):
     def test_an_objection_goes_to_the_author_once(self):
         self.make(self.files())
         self.opinions = [{"better": "old"}]
-        report = self.go(writes(SMALL + "\n\n"), writes(SMALL))
+        report = self.go(writes(SMALL_TOO), writes(SMALL))
         self.assertEqual((report["status"], len(report["rounds"]), len(self.reader_prompts)), ("accepted", 2, 3), report)
         self.assertIn("because of ?old", self.prompts[1])  # half a character could not be sent
         self.assertIn(CALC, self.prompts[1])
@@ -250,6 +251,29 @@ class Deciding(Case):
             with self.subTest(irv=irv, places=places):
                 self.assertEqual(worth.enough(irv, places), wanted)
 
+    def test_what_an_earlier_reader_missed_is_not_forgotten(self):
+        reason = "# Keep the brackets: the parser of the log needs them"
+        source, kept = CALC.replace("    text = str", f"    {reason}\n    text = str"), SMALL.replace("    return f", f"    {reason}\n    return f")
+        for revision, status, calls in ((SMALL + "\nx = 1\n", "not_better", 4), (kept, "accepted", 4), (SMALL, "not_better", 2), (SMALL + "\n\n", "not_better", 2)):
+            with self.subTest(revision):
+                self.setUp()
+                self.opinions = [{"lost": [reason, "Keep these brackets \ud83d"]}]
+                self.make(self.files() | {"calc.py": source})
+                report = self.go(writes(SMALL), writes(revision))
+                self.assertEqual((report["status"], len(self.reader_prompts), len(report["rounds"])), (status, calls, 2), report)
+                self.assertEqual(report["comments_to_check"], ["Keep these brackets ?"])
+                self.assertIn("is gone: " + reason, self.prompts[1])
+                self.assertEqual((self.run_folder / "result.patch").exists(), status == "accepted")
+
+    def test_an_interrupted_run_is_reported_and_cleaned_up(self):
+        def stop(prompt, folder):
+            self.reader_views.append(folder)
+            raise KeyboardInterrupt
+        self.read = stop
+        report = self.report_of()
+        self.assertEqual((report["status"], report["not_removed"], self.exit), ("error", [], 1), report)
+        self.assertFalse(self.reader_views[0].exists())
+
     def test_an_objection_in_the_last_allowed_round_ends_the_run(self):
         self.opinions = [{"better": "old"}]
         report = self.report_of(max_repairs=0)
@@ -259,14 +283,14 @@ class Deciding(Case):
         broken = writes(SMALL.replace("a + b", "a * b"))
         self.make(self.files())
         self.opinions = [{"better": "old"}]
-        report = self.go(broken, broken, writes(SMALL), broken, broken, writes(SMALL))
+        report = self.go(broken, broken, writes(SMALL_TOO), broken, broken, writes(SMALL))
         self.assertEqual((report["status"], len(report["rounds"])), ("accepted", 6), report)
 
     def test_withheld_tests_reach_neither_readers_nor_a_revision(self):
         inline = "# --- tests\ndef check():\n    assert add(1, 1) == 2\n"
         self.opinions = [{"better": "old"}]
         self.make(self.files() | {"calc.py": CALC + inline}, tests_from="# --- tests")
-        report = self.go(writes(SMALL + "\n\n"), writes(SMALL))
+        report = self.go(writes(SMALL_TOO), writes(SMALL))
         self.assertEqual((report["status"], len(self.prompts), len(self.reader_views)), ("accepted", 2, 3), report)
         for text in [*self.prompts, *(content for _, shown, _ in self.reader_views for content in shown.values())]:
             self.assertNotIn("check()", text)
@@ -288,6 +312,7 @@ class Deciding(Case):
         before = {"a.py": '"""Keep the order: the reader is old."""\nx = 1  # in ms\n'}
         self.assertEqual(worth.lost(["Keep the order", "in ms", "x = 1"], before, {"a.py": "y = 1\n"}), (["Keep the order", "in ms"], ["x = 1"]))
         self.assertEqual(worth.lost(["Keep the order", "in ms"], before, {"b.py": "# keep\n# in ms\n# Keep the\n# order\n"}), ([], []))
+        self.assertEqual(worth.lost(["# in ms"], before, {"a.py": "in ms\n"}), (["# in ms"], []))  # words in code are no comment
         self.assertEqual(worth.lost(["#"], {"a.py": "x = 1\n"}, {"a.py": "x\n"}), ([], []))
         for quote, gone, unsure in (("never written", [], ["never written"]), ("he order", [], ["he order"]), ("Keep the ord", [], ["Keep the ord"]),
                                     ("# Keep the order:", ["# Keep the order:"], []), ("x" * 999, [], ["x" * 300])):
@@ -296,7 +321,7 @@ class Deciding(Case):
 
     def test_an_unusable_answer_is_asked_for_again_once(self):
         wrong = [{"text": "B is better"}, {"text": '{"changes": [], "comments_only_in": {"A": [], "B": []}, "better": "B", "why": ""}'}, {"read": ["other.py:1-2"]},
-                 {"read": []}, {"read": ["calc.py:7-1"]}, {"read": ["calc.py:500-600"]}, {"read": ["calc.py:0"]}, {"count": 2}, {"count": 4},
+                 {"read": []}, {"read": ["calc.py:7-1"]}, {"read": ["calc.py:500-600"]}, {"read": ["calc.py:0"]}, {"count": 2}, {"count": 4}, {"better": "C"}, {"read": ["calc.py:1"] * 1001},
                  {"edit": []}, {"edit": None}, {"edit": ["other.py:1"]}, {"edit": ["../../calc.py:1"]}, {"edit": ["calc.py:9-1"]}, {"edit": ["calc.py:999"]},
                  {"edit": {"calc.py:1": 1}}, {"lost": "# text"}, {"lost": [{"comment": "# text"}]}]
         self.make(self.files())
@@ -360,6 +385,8 @@ class Finding(Case):
         self.assertEqual(kinds, "if c = = string | | c = = string { x }".split())
         for path, text in (("a.rs", "/* " * 100_000), ("a.rs", '"' + '\\"' * 100_000), ("a.ts", "'" + "\\'" * 100_000), ("a.py", 'x="' * 30_000)):
             self.assertLess(len(list(worth.pieces(path, text))), 100_000)  # at once
+        kinds = [piece.lastgroup or piece[0] for piece in worth.pieces("a.rs", 'let x = br##"a "# { \n } "##; let y = "b \\" {\n"; r#type; z')]
+        self.assertEqual(kinds, "let x = string ; let y = string ; r # type ; z".split())
         lines = [f"call_{number}(first, second);\n" for number in range(12)] * 2
         noted = "".join(f"{line}// note {number}\n" for number, line in enumerate(lines))
         self.assertEqual(worth.repeated([("a.rs", noted)]), worth.repeated([("a.rs", "".join(lines))]))
@@ -375,6 +402,19 @@ class Finding(Case):
         for place in ("src/b.py:1", "src/a.py", "../secret.txt:1-9", "src/a.py:3-2", "src/a.py:0", "src/a.py:9", "src/a.py:1-9999999999"):
             with self.subTest(place), self.assertRaises(ValueError):
                 worth.volume(files, ["src/a.py:1", place])
+
+    def test_rust_without_its_test_modules(self):
+        body = ''' {\n    use super::*;\n    #[test]\n    fn t() { let x = r#"{\n}\n}"#; let y = '}'; } // }\n}'''
+        for before in ("#[cfg(test)]\nmod tests", "#[cfg(test)]\n#[path = \"x[.rs\"]\n#[allow(dead_code)]\npub(crate) mod tests", "#[cfg(test)] // why\nmod tests",
+                       '#[cfg(all(test, feature = "dev"))]\nmod tests', "#[cfg(all(windows, test))] pub mod t", "#[allow(x)]\n#[cfg(test)]\nmod t"):
+            with self.subTest(before):
+                self.assertEqual(worth.without_tests(f"fn a() {{}}\n{before}{body}\nfn b() {{}}\n"), "fn a() {}\n\nfn b() {}\n")
+        for whole in ("#[cfg(test)]\nuse a::b;\nfn a() {}\n", "#[cfg(test)]\nmod fuzz;\nmod b {}\n", "#[cfg(not(test))]\nmod a {}\n", "#[cfg(all(not(test), unix))]\nmod a {}\n",
+                      "#[cfg(any(test, unix))]\nmod a {}\n", '#[cfg(feature = "test")]\nmod a {}\n', "#![cfg(test)]\nmod a {}\n", "mod tests {}\n", "// #[cfg(test)]\nmod a {}\n", "#", ""):
+            with self.subTest(whole):
+                self.assertEqual(worth.without_tests(whole), whole)
+        self.assertEqual(worth.without_tests("a();\n#[cfg(test)]\nmod t { {"), "a();\n")
+        self.assertEqual(len(worth.without_tests("#[a]" * 50_000)), 200_000)  # at once
 
     def test_lines_that_touch_are_one_place_to_edit(self):
         files = {"src/a.py": "1\n" * 9, "b.py": "1\n" * 9}
@@ -428,6 +468,20 @@ class Finding(Case):
         out.flush()
         return out.buffer.getvalue().decode()
 
+    def test_the_document_states_the_limits(self):
+        text = (Path(slim.__file__).parent.parent / "SKILL.md").read_text(encoding="utf-8").replace(" %", "%")
+        for said in (f"files under {worth.SMALL} tokens and files over {worth.LARGE:,} characters", f"repeat at least {worth.LITTLE:.0%} of their code",
+                     f"the IRV fell by less than {worth.ENOUGH:.0%}, and the places to edit by less than {worth.FEWER:.0%}"):
+            self.assertIn(said, text)
+
+    def test_the_survey_counts_the_changes_of_a_year(self):
+        stream = ""
+        for number, days in enumerate((800, 400, 300, 2)):
+            stream += f"commit refs/heads/main\ncommitter t <t@localhost> {int(time.time()) - days * 86400} +0000\ndata 1\nx\nM 100644 inline a.py\ndata 1\n{number}\n"
+        for arguments in (["init", "-q", "-b", "main"], ["fast-import", "--quiet"]):
+            subprocess.run(["git", "-C", str(self.root), *arguments], input=stream.encode(), check=True)
+        self.assertEqual([changes for *_, changes, _ in worth.survey(self.root, {"a.py": self.COPIES * 3})], [2])
+
     def test_the_survey_puts_code_that_changes_often_first(self):
         big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(6))
         with mock.patch.object(worth, "log", lambda *_: "small.py\n" * 9 + "big.py\nother.py\n"):
@@ -445,7 +499,7 @@ class Finding(Case):
         many = {f"src/{number} 日本.py": big for number in range(20)}
         said = self.survey(many | {
             "src/lib.rs": "fn plain() {}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n" + big.replace("\ndef", "\n def") + "}\n" + plain,
-            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nmod fuzz;\n" + big, "src/min.js": big * 300}, "src")
+            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 300}, "src")
         self.assertEqual(len(re.findall(r"(?m)%  +\d+  +1  \d+ 日本\.py\r?$", said)), 20, said)
         self.assertRegex(said, r"(?m)%  +\d+  +1  early\.rs\r?$")  # the attribute does not end the production code
         self.assertIn("21 of 22 files", said)  # lib.rs counts, without the repetition in its tests
@@ -617,8 +671,10 @@ class Refusing(Case):
         for text in ("latest = test(1)\n", "[TestableAttribute]\n", "# import unittest\n", "audit('x')\n", "bool TESTING(int);\n",
                      "#[cfg(test)]\nuse a::b;\n", "#[cfg(test)]\npub(crate) use a::b;\n", "#[cfg(test)]\nmod fuzz;\n"):
             self.assertFalse(slim.TEST_CODE.search(text), text)
-        self.assertTrue(slim.TEST_FILE.search("src/FooTests.cs") and slim.TEST_FILE.search("a/FooTest.java"))
-        self.assertFalse(slim.TEST_FILE.search("src/latest.py") or slim.TEST_FILE.search("src/JobSpec.cs"))
+        for path in ("src/FooTests.cs", "a/FooTest.java", "src/tests.rs", "test.js", "Foo.Tests/Rules.cs", "FooTests/Rules.cs"):
+            self.assertTrue(slim.TEST_FILE.search(path), path)
+        for path in ("src/latest.py", "src/JobSpec.cs", "latest/a.py", "src/contest.rs", "Testing/a.cs", "src/attest/a.rs"):
+            self.assertFalse(slim.TEST_FILE.search(path), path)
         (self.repo / "AppSpec.py").parent.mkdir(parents=True)
         (self.repo / "AppSpec.py").write_text(TESTS)
         self.expect_error("holds test code", context=["AppSpec.py"])

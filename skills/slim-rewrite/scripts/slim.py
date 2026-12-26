@@ -28,13 +28,11 @@ import time
 import boundary
 import worth
 
-TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)test_|[._-](test|spec)s?\.|(?-i:[a-z0-9]Tests?\.)", re.I)
+TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)(test_|tests?\.)|[._-](test|spec)s?\.|(?-i:[a-z0-9.]Tests?[./])", re.I)
 TEST_CODE = re.compile(r"""^\s*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\[(?:\w+::)*test\b|@Test\b
     |\#\[cfg\(test\)\](?!\s*(?:pub(?:\([^)\n]*\))?\s+)?(?:use\b|mod\s+\w+\s*;))
     |\[(?:STA)?(?:Test|TestMethod|TestClass|TestFixture|TestCase|Fact|Theory)\b|TEST(?:_[A-Z]+)?\s*\(
     |(?:describe|it|test)(?:\.\w+)*\(\s*['"`])""", re.M | re.X)
-# a test module of a Rust file, up to the bracket at the start of a line that ends it; the attribute alone can also mark a `use` at the top
-RUST_TESTS = re.compile(r"^#\[cfg\(test\)\]\s*(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)\n]*\))?\s+)?mod\s+\w+\s*\{.*?(?:^\}|\Z)", re.M | re.S)
 DEFAULTS = {"build": [], "setup": [], "context": [], "accept_gaps": [], "read": [], "env": {}, "tests_from": None,
             "anyway": False, "agent": "claude", "model": None, "budget": None, "max_repairs": 6, "timeout": 600, "author_timeout": 1800}
 REQUIRED = ("repo", "files", "checks", "knockouts")
@@ -299,6 +297,7 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
     # the readers can see where they are, so the path must not say what this run is for: a shorter version would be the new one
     views = Path(tempfile.mkdtemp(prefix="versions-")).resolve()
     report["views"] = str(views)
+    print("the readers will work in", views, flush=True)
 
     def reader(prompt, folder):
         session = sessions.ask(prompt, folder)
@@ -310,7 +309,7 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
         context="These are for reading only; changes to them are ignored:\n" + "\n".join("- " + path for path in others) if others else "",
         withheld=" The end of some files is withheld: it uses the file's private names, so keep those too." if any(
             tail for _, tail in lent.values()) else "")
-    prompt, best, stalled, revised = task, None, 0, False
+    prompt, best, stalled, refused, quotes = task, None, 0, None, []
     for attempt in range(1 + job["max_repairs"]):
         session = sessions.ask(prompt, workspace)
         if session["error"] and attempt == 0 and not session["spent"]:
@@ -333,17 +332,20 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
             if size >= report["tokens_before"]:
                 report["status"] = "no_gain"
                 return None
-            facts["readers"] = readers = worth.compare(reader, views / str(attempt + 1), {path: head for path, (head, _) in lent.items()}, heads, expected)
-            report |= {"irv": readers["irv"], "places": readers["places"],
-                       "comments_to_check": sorted({quote for opinion in readers["opinions"] for quote in opinion["unconfirmed"]})}
+            shape = {path: "".join(head.split()) for path, head in heads.items()}
+            if shape == refused:  # apart from white space; other readers must not be asked until some say yes
+                report["status"] = "not_better"
+                return None
+            facts["readers"] = readers = worth.compare(reader, views / str(attempt + 1), {path: head for path, (head, _) in lent.items()}, heads, expected, quotes)
+            report |= {"irv": readers["irv"], "places": readers["places"], "comments_to_check": readers["unconfirmed"]}
             print(f"  readers: IRV {' -> '.join(map(str, readers['irv']))}, places to edit {' -> '.join(map(str, readers['places']))}, objections: {readers['objections'] or 'none'}", flush=True)
             if not readers["objections"]:
                 report["status"] = "accepted" if worth.enough(readers["irv"], readers["places"]) else "small_gain"
                 return changed
-            if revised or attempt == job["max_repairs"]:
+            if refused or attempt == job["max_repairs"]:
                 report["status"] = "not_better"
                 return None
-            revised, best, stalled = True, None, 0
+            refused, quotes, best, stalled = shape, readers["quotes"], None, 0
             prompt = (task + "\n\nThe files hold your previous attempt. It behaves like the original, but somebody who read both, without "
                       "knowing which is new, objects as below. Take back what that is about, to the original code where that was more "
                       "direct, and keep the rest. If little remains that is really better, that is a good result.\n\n"
@@ -442,10 +444,12 @@ def survey(repo):
     """Print the production files with enough repeated code to be worth a rewrite, those that cost most reading first."""
     repo = Path(repo).resolve()
     files = {}
-    for path in git(repo, "ls-files", "-z").decode("utf-8").split("\0"):
+    for path in git(repo, "ls-files", "-z").decode("utf-8", "replace").split("\0"):  # a name that is not UTF-8 is left out
         if worth.SOURCE.search(path) and not TEST_FILE.search(path) and (repo / path).is_file():
             text = (repo / path).read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
-            files[path] = RUST_TESTS.sub("", text) if path.endswith(".rs") else text
+            text = worth.without_tests(text) if path.endswith(".rs") else text
+            if all("cfg" in found[0] for found in TEST_CODE.finditer(text)):  # a helper for tests does not make the file a test
+                files[path] = text
     found = worth.survey(repo, files)
     promising = [item for item in found if item[1] >= worth.LITTLE]
     print(f"{len(promising)} of {len(found)} files of {worth.SMALL} tokens or more repeat at least {worth.LITTLE:.0%} of their code"
@@ -481,7 +485,7 @@ def main():
         folder.mkdir(parents=True)
         run = folder  # only from here on is it this run's own, to report in and to clean up
         carry_out(job, run, options.baseline, report)
-    except Exception as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
+    except (Exception, KeyboardInterrupt) as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
         report |= {"status": "error", "error": f"{type(error).__name__}: {error}"}
     if run:
         own = [run / name for name in ("proof", "work", "clean", "patch")]
