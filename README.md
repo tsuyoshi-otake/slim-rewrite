@@ -65,7 +65,7 @@ Copy-Item -Recurse -Force slim-rewrite\codex\slim-rewrite "$HOME\.codex\skills"
 
 最初は「候補を挙げるだけ」と頼んでください。script を直接使うなら `python scripts\slim.py <リポジトリ> --survey` です。次に「`--baseline` だけ」と頼むと、書き直しをせずに、テストが十分かどうかを調べます。job ファイルの書き方と、Rust、.NET、C++、Node の設定例は [SKILL.md](skills/slim-rewrite/SKILL.md) にあります。
 
-書くモデルの初期値は Claude が `claude-opus-5-6`、Codex が `config.toml` の `model` で、effort はどちらも `xhigh` です。**モデルの利用料がかかります。** 書く側 1 回と見比べる側 2 回が最低限で、やり直しがあれば増えます。上の Rust の例では Claude で 1.14 USD でした。1 回の上限の初期値は Claude が 5 USD、Codex が 50 万 token です。Codex の上限は、書き直しの各回の間にだけ確認します。
+書くモデルの初期値は Claude が `claude-opus-5-6`、Codex が `config.toml` の `model` で、effort はどちらも `xhigh` です。**モデルの利用料がかかります。** 書く側 1 回と見比べる側 2 回が最低限で、やり直しがあれば増えます。上の Rust の例では Claude で 1.14 USD でした。1 回の上限の初期値は Claude が 5 USD、Codex が 50 万 token です。Codex の上限は、セッションとセッションの間にだけ確認します。
 
 ## 限界
 

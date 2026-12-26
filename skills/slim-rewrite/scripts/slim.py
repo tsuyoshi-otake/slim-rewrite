@@ -11,6 +11,7 @@ The job file is described in ../SKILL.md. The repository is only read. The exit 
 import argparse
 import codecs
 import contextlib
+import difflib
 import hashlib
 import io
 import json
@@ -100,9 +101,17 @@ def text_of(raw, path):
 
 
 def shaped(text, original):
-    """The bytes of `text` with the byte order mark and line ends of the original file."""
-    if b"\r\n" in original:
-        text = text.replace("\n", "\r\n")
+    """The bytes of `text` with the byte order mark and line ends of the original file. Where these are mixed, a line that stays keeps its own."""
+    ends = re.findall(rb"\r?\n", original)
+    usual = "\r\n" if ends.count(b"\r\n") * 2 > len(ends) else "\n"
+    lines = text.split("\n")
+    if len(set(ends)) == 2:
+        old = original.decode("utf-8-sig").split("\n")
+        kept = difflib.SequenceMatcher(None, [line.removesuffix("\r") for line in old], lines).get_matching_blocks()
+        own = {block.b + n: ends[block.a + n].decode() for block in kept for n in range(block.size) if block.a + n < len(ends)}
+        text = "".join(line + own.get(n, usual) for n, line in enumerate(lines[:-1])) + lines[-1]
+    else:
+        text = usual.join(lines)
     return (codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b"") + text.encode("utf-8")
 
 
@@ -346,7 +355,7 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
             if refused or attempt == job["max_repairs"]:
                 report["status"] = "not_better"
                 return None
-            refused, quotes, best, stalled = shape, readers["quotes"], None, 0
+            refused, quotes, best = shape, readers["quotes"], None
             prompt = (task + "\n\nThe files hold your previous attempt. It behaves like the original, but somebody who read both, without "
                       "knowing which is new, objects as below. Take back what that is about, to the original code where that was more "
                       "direct, and keep the rest. If little remains that is really better, that is a good result.\n\n"
@@ -376,7 +385,7 @@ def on_disk(original, path):
 
 def write_patch(original, changed, run):
     """result.patch, made in a repository of its own; tells whether the user's checkout would take it."""
-    folder = run / "patch"
+    folder, inner = run / "patch", git(original.repo, "rev-parse", "--show-prefix").decode("utf-8").removesuffix("\n")
     folder.mkdir()
     git(folder, "init", "-q")
     for key, value in (("core.autocrlf", "false"), ("core.safecrlf", "false"), ("user.name", "slim"), ("user.email", "slim@localhost")):
@@ -385,8 +394,9 @@ def write_patch(original, changed, run):
     after = {path: shaped(text_of(raw, path), before[path]) for path, raw in changed.items()}
     for files in (before, after):
         for path, raw in files.items():
-            (folder / path).parent.mkdir(parents=True, exist_ok=True)
-            (folder / path).write_bytes(raw)
+            target = folder / inner / path  # a patch names files from the top of the repository, also when the job is about a folder in it
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
         if files is before:
             git(folder, "add", "-f", "-A")
             git(folder, "commit", "-q", "--no-verify", "--no-gpg-sign", "-m", "original")
@@ -480,10 +490,12 @@ def survey(repo):
 
 def finish(run, report):
     """Write the report, delete the work folders, and add to the report what could not be deleted."""
-    if report["status"] not in ("accepted", "small_gain"):
-        (run / "result.patch").unlink(missing_ok=True)
-        report.pop("patch", None)
     own = [run / name for name in ("proof", "work", "clean", "patch")]
+    if report["status"] not in ("accepted", "small_gain"):
+        report.pop("patch", None)
+        own.append(run / "result.patch")
+        with contextlib.suppress(OSError):  # when another program holds it, the report names it
+            own[-1].unlink()
     if "views" in report:
         own.append(Path(report.pop("views")))
     for clean in (lambda folder: not folder.exists(), remove):  # the report first: whatever ends the clean-up must not cost the result
@@ -512,23 +524,27 @@ def main():
             return 1
     report = {"status": "error", "spent": 0, "rounds": []}
     run = None
+    interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN) or signal.SIG_DFL  # only carry_out can be interrupted: a run folder always gets its report
     try:
-        job = load(options.job)
-        repo = Path(job["repo"]).resolve()
-        folder = Path(options.runs).resolve() / f"{repo.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-        if folder.is_relative_to(repo):
-            raise JobError("The run folder may not lie in the repository")
-        folder.mkdir(parents=True)
-        run = folder  # only from here on is it this run's own, to report in and to clean up
-        carry_out(job, run, options.baseline, report)
+        try:
+            job = load(options.job)
+            repo = Path(job["repo"]).resolve()
+            folder = Path(options.runs).resolve() / f"{repo.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+            if folder.is_relative_to(repo):
+                raise JobError("The run folder may not lie in the repository")
+            folder.mkdir(parents=True)
+            run = folder  # only from here on is it this run's own, to report in and to clean up
+            signal.signal(signal.SIGINT, interrupt)
+            carry_out(job, run, options.baseline, report)
+        finally:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (Exception, KeyboardInterrupt) as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
         report |= {"status": "error", "error": f"{type(error).__name__}: {error}"}
-    if run:
-        interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)  # deleting takes seconds
-        try:
+    try:
+        if run:
             finish(run, report)
-        finally:
-            signal.signal(signal.SIGINT, interrupt or signal.SIG_DFL)
+    finally:
+        signal.signal(signal.SIGINT, interrupt)
     print("status:", report["status"], report.get("error", ""))
     return 0 if report["status"] in ("ready", "accepted") else 1
 

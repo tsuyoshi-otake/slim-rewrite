@@ -153,7 +153,7 @@ class Accepting(Case):
         self.assertEqual((self.repo / "calc.py").read_text(), SMALL)  # with this setting Git itself writes the line ends of Windows
 
     def test_a_file_that_the_user_changed_meanwhile_is_left_alone(self):
-        for change in (lambda path: path.write_text("x = 1\n"), Path.unlink):
+        for change in (lambda path: path.write_text("x = 1\n"), lambda path: path.write_bytes(b"\xff"), Path.unlink):
             self.setUp()
             self.make(self.files())
 
@@ -169,6 +169,31 @@ class Accepting(Case):
     def test_half_a_character_from_the_author_does_not_stop_the_report(self):
         self.said = "\ud83d"
         self.assertEqual(self.report_of()["status"], "accepted")
+
+    def test_the_patch_of_a_job_on_a_folder_in_the_repository_names_the_right_file(self):
+        self.make(self.files() | {f"app 日本/{path}": content for path, content in self.files().items()})
+        top, self.repo = self.repo, self.repo / "app 日本"
+        self.job["repo"] = str(self.repo)
+        report = self.go(writes(SMALL))
+        self.assertEqual((report["status"], report["patch_applies"]), ("accepted", True), report)
+        for place in (top, self.repo):
+            subprocess.run(["git", "-C", str(place), "apply", report["patch"]], check=True)
+            self.assertEqual(((self.repo / "calc.py").read_text(), (top / "calc.py").read_text()), (SMALL, CALC))
+            subprocess.run(["git", "-C", str(top), "checkout", "-q", "."], check=True)
+
+    def test_lines_that_stay_keep_their_line_ends_where_these_are_mixed(self):
+        for setting in ("true", "false"):
+            for old, ends in ((CALC.replace("\n", "\r\n", 5), "\n"), (CALC.replace("\n", "\r\n").replace("\r\n", "\n", 2), "\r\n")):
+                self.setUp()
+                self.make(self.files() | {"calc.py": old.encode()})
+                subprocess.run(["git", "-C", str(self.repo), "config", "core.autocrlf", setting], check=True)
+                report = self.go(writes(SMALL))
+                self.assertEqual((report["status"], report["patch_applies"]), ("accepted", True), report)
+                changes = {sign: re.findall(rb"(?m)^\%c(?![-+]{2})([^\r\n]*)(\r?\n)" % sign, Path(report["patch"]).read_bytes()) for sign in b"-+"}
+                self.assertFalse({line for line, _ in changes[43] if line} & {line for line, _ in changes[45]}, changes)
+                self.assertEqual({end.decode() for _, end in changes[43]}, {ends})
+                subprocess.run(["git", "-C", str(self.repo), "apply", report["patch"]], check=True)
+                self.assertEqual((self.repo / "calc.py").read_text(), SMALL)
 
     def test_the_patch_does_not_depend_on_the_users_git_settings(self):
         self.make(self.files())
@@ -311,6 +336,45 @@ class Deciding(Case):
             report = self.report_of()
         self.assertEqual((report["status"], report["not_removed"], set(removed), self.exit), ("accepted", [], {"accepted"}, 0), report)
 
+    def test_an_interrupt_at_any_line_of_main_leaves_a_report(self):
+        self.make(self.files())
+        (self.root / "job.json").write_text(json.dumps(self.job))
+        usual = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, usual)
+        reports = 0
+        for number in range(100):
+            seen, runs = [], self.root / f"runs{number}"
+
+            def trace(frame, event, _):
+                if event == "line":
+                    seen.append(frame.f_lineno)
+                    if len(seen) == number + 1:
+                        _thread.interrupt_main()
+                return trace if frame.f_code is slim.main.__code__ else None
+            signal.signal(signal.SIGINT, usual)
+            with mock.patch.object(slim, "carry_out", lambda job, run, only, report: report.update(status="ready")), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())), \
+                    mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(runs)]), contextlib.suppress(KeyboardInterrupt):
+                sys.settrace(trace)
+                try:
+                    slim.main()
+                finally:
+                    sys.settrace(None)
+            for folder in runs.glob("*"):
+                self.assertTrue((folder / "report.json").is_file(), f"line {seen[-1]}")
+                reports += 1
+            if len(seen) <= number:
+                break
+        self.assertGreater(reports, 10)
+        self.assertLess(number, 99)
+
+    def test_what_another_program_holds_open_is_named(self):
+        run = self.root / "run"
+        (run / "work").mkdir(parents=True)
+        report = {"status": "error", "patch": "result.patch"}
+        with (run / "work/log").open("w"), (run / "result.patch").open("w"), contextlib.redirect_stdout(io.StringIO()):
+            slim.finish(run, report)
+        self.assertEqual(json.loads((run / "report.json").read_text())["not_removed"], [str(run / "work"), str(run / "result.patch")])
+
     def test_a_run_that_fails_late_leaves_no_patch(self):
         git = slim.git
 
@@ -335,7 +399,7 @@ class Deciding(Case):
         broken = writes(SMALL.replace("a + b", "a * b"))
         self.make(self.files())
         self.opinions = [{"better": "old"}]
-        report = self.go(broken, broken, writes(SMALL_TOO), broken, broken, writes(SMALL))
+        report = self.go(broken, writes(SMALL_TOO), broken, broken, broken, writes(SMALL))
         self.assertEqual((report["status"], len(report["rounds"])), ("accepted", 6), report)
 
     def test_withheld_tests_reach_neither_readers_nor_a_revision(self):
@@ -534,6 +598,13 @@ class Finding(Case):
             subprocess.run(["git", "-C", str(self.root), *arguments], input=stream.encode(), check=True)
         self.assertEqual([changes for *_, changes, _ in worth.survey(self.root, {"a.py": self.COPIES * 3})], [2])
 
+    def test_the_history_does_not_depend_on_the_users_git_settings(self):
+        self.make({"a.py": "x = 1\n"})
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-q", "--amend", "-m", "日本"], check=True)
+        (self.root / "gitconfig").write_text("[log]\n\tshowRoot = false\n[i18n]\n\tlogOutputEncoding = Shift_JIS\n")
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "gitconfig")}):
+            self.assertEqual(worth.log(self.repo, "--name-only", "--format=%s").split(), ["日本", "a.py"])
+
     def test_the_survey_puts_code_that_changes_often_first(self):
         big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(6))
         with mock.patch.object(worth, "log", lambda *_: "small.py\n" * 9 + "big.py\nother.py\n"):
@@ -728,7 +799,9 @@ class Refusing(Case):
             self.assertTrue(slim.TEST_FILE.search(path), path)
         for path in ("src/latest.py", "src/JobSpec.cs", "latest/a.py", "src/contest.rs", "Testing/a.cs", "src/attest/a.rs"):
             self.assertFalse(slim.TEST_FILE.search(path), path)
-        self.assertFalse(slim.TEST_CODE.search("\n" * 200_000))  # at once
+        start = time.perf_counter()
+        self.assertFalse(slim.TEST_CODE.search("\n" * 40_000))
+        self.assertLess(time.perf_counter() - start, 5)  # it takes milliseconds, or half a minute when each line looks at all others
         (self.repo / "AppSpec.py").parent.mkdir(parents=True)
         (self.repo / "AppSpec.py").write_text(TESTS)
         self.expect_error("holds test code", context=["AppSpec.py"])
