@@ -2,7 +2,7 @@
 original's own checks pass and two readers, who do not know which version is new, prefer it.
 
     python slim.py REPO --survey         where a rewrite could pay (no model use)
-    python slim.py JOB.json --baseline   validate the job: isolation, original checks, knockouts (no model use)
+    python slim.py JOB.json --baseline   validate the job: original checks, knockouts (no model use)
     python slim.py JOB.json              the same, then the rewrite; writes result.patch when everything passed
 
 The job file is described in ../SKILL.md. The repository is only read. The exit status is 0 for "ready" and
@@ -27,7 +27,7 @@ import tarfile
 import tempfile
 import time
 
-import boundary
+import processes
 import worth
 
 TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)(test_|tests?\.)|[._-](test|spec)s?\.|(?-i:[a-z0-9.]Tests?[./])", re.I)
@@ -35,7 +35,7 @@ TEST_CODE = re.compile(r"""^[ \t]*(?:(?:import|from)\s+(?:unittest|pytest)\b|\#\
     |\#\[cfg\(test\)\](?!\s*(?:pub(?:\([^)\n]*\))?\s+)?(?:use\b|mod\s+\w+\s*;))
     |\[(?:STA)?(?:Test|TestMethod|TestClass|TestFixture|TestCase|Fact|Theory)\b|TEST(?:_[A-Z]+)?\s*\(
     |(?:describe|it|test)(?:\.\w+)*\(\s*['"`])""", re.M | re.X)
-DEFAULTS = {"build": [], "setup": [], "context": [], "accept_gaps": [], "read": [], "env": {}, "tests_from": None,
+DEFAULTS = {"build": [], "setup": [], "context": [], "accept_gaps": [], "env": {}, "tests_from": None,
             "anyway": False, "agent": "claude", "model": None, "budget": None, "max_repairs": 6, "timeout": 600, "author_timeout": 1800}
 REQUIRED = ("repo", "files", "checks", "knockouts")
 BUILD_FAILED = 10 ** 6  # a score worse than any number of failing tests
@@ -57,6 +57,7 @@ Obligations, in this order:
 Comments: keep every one that states a design idea, a purpose, a reason, a unit or a safety condition, and take it along when its code
 moves. Remove those that only repeat what the code says, and code that is commented out. Keep license headers and type annotations.
 Keep the file's formatting style. Do not move logic into data files, invent a configuration language, or add a dependency.
+Everything for this task is in this folder: read and change nothing outside it.
 You see no tests and need not run anything; a separate verifier runs the original's checks. Never write code that detects
 tests or special-cases inputs. New files are ignored, and no file may be deleted.{withheld}
 This task is complete in itself: skip any general process rules you were given, such as issues, memory files or commits.
@@ -74,7 +75,7 @@ class BudgetSpent(RuntimeError):
 def git(repo, *arguments):
     done = subprocess.run(["git", "-C", str(repo), *arguments], capture_output=True)
     if done.returncode:
-        raise JobError(f"git {arguments[0]}: {boundary.decode(done.stderr).strip()}")
+        raise JobError(f"git {arguments[0]}: {processes.decode(done.stderr).strip()}")
     return done.stdout
 
 
@@ -84,9 +85,9 @@ def load(path):
     if missing or unknown:
         raise JobError(f"job file: missing or empty {missing}, unknown {sorted(unknown)}")
     job = DEFAULTS | given
-    if job["agent"] not in boundary.AGENTS:
-        raise JobError(f"job file: agent must be one of {sorted(boundary.AGENTS)}")
-    *_, job["unit"], usual = boundary.AGENTS[job["agent"]]
+    if job["agent"] not in processes.AGENTS:
+        raise JobError(f"job file: agent must be one of {sorted(processes.AGENTS)}")
+    *_, job["unit"], usual = processes.AGENTS[job["agent"]]
     job["budget"] = usual if job["budget"] is None else job["budget"]
     if job["budget"] <= 0:
         raise JobError("job file: budget must be more than 0")
@@ -116,10 +117,10 @@ def shaped(text, original):
 
 
 def within(tree, path):
-    """tree/path, refused when a link leads out of the tree: checked code may plant one, and this process is not confined."""
+    """tree/path, refused when a link leads out of the tree: checked code or an author may have made one."""
     target = (tree / path).resolve()
     if not target.is_relative_to(tree):
-        raise boundary.BoundaryError(f"{path} leads out of {tree}, to {target}")
+        raise JobError(f"{path} leads out of {tree}, to {target}")
     return target
 
 
@@ -192,18 +193,16 @@ class Verifier:
         self.job, self.original, self.run, self.expected = job, original, run, None
 
     def prepare(self, name):
-        """A tree of the original commit with its dependencies. `setup` runs outside the sandbox, before candidate code is in the tree."""
-        tree = self.run / name / "tree"
+        """A tree of the original commit with its dependencies."""
+        tree = self.run / name
         tree.mkdir(parents=True)
         with tarfile.open(fileobj=io.BytesIO(self.original.archive)) as tar:
             tar.extractall(tree, filter="data")
-        sandbox = boundary.Sandbox(tree, self.run / name / "home", self.job["read"], self.job["env"])
         for command in self.job["setup"]:
-            program = shutil.which(command[0]) or command[0]
-            code, output = boundary.execute([program, *command[1:]], tree, self.job["timeout"], sandbox.setup_environment())
+            code, output = processes.run(command, tree, self.job["timeout"], self.job["env"])
             if code != 0:
-                raise JobError(f"setup {command} ended with {code}:\n{boundary.redact(output)[-1500:]}")
-        return sandbox
+                raise JobError(f"setup {command} ended with {code}:\n{output[-1500:]}")
+        return tree
 
     def place(self, tree, changed):
         """Put every tracked file back to the frozen bytes, except the changed ones. Unchanged files keep their time stamp."""
@@ -213,47 +212,47 @@ class Verifier:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(raw)
 
-    def observe(self, sandbox, changed):
+    def observe(self, tree, changed):
         """Run build and checks on the original with `changed` files: (build error or None, one observation per check)."""
-        self.place(sandbox.tree, changed)
+        self.place(tree, changed)
         for command in self.job["build"]:
-            code, output = sandbox.run(command, self.job["timeout"])
+            code, output = processes.run(command, tree, self.job["timeout"], self.job["env"])
             if code != 0:
                 return f"build {command} ended with {code}:\n{output[-3000:]}", []
         seen = []
         for check in self.job["checks"]:
-            self.place(sandbox.tree, changed)  # the build or an earlier check may have changed a tracked file
+            self.place(tree, changed)  # the build or an earlier check may have changed a tracked file
             for artifact in check.get("artifacts", []):
-                within(sandbox.tree, artifact).unlink(missing_ok=True)
-            code, output = sandbox.run(check["run"], check.get("timeout", self.job["timeout"]))
+                within(tree, artifact).unlink(missing_ok=True)
+            code, output = processes.run(check["run"], tree, check.get("timeout", self.job["timeout"]), self.job["env"])
             facts = {"exit": code}
             if "passed" in check:
                 facts["passed"] = sum(int(count) for count in re.findall(check["passed"], output))
             if check.get("compare") == "output":
                 facts["output"] = output
             for artifact in check.get("artifacts", []):
-                made = within(sandbox.tree, artifact)
+                made = within(tree, artifact)
                 facts[artifact] = hashlib.sha256(made.read_bytes()).hexdigest() if made.is_file() else None
             seen.append((facts, output))
         return None, seen
 
-    def freeze(self, sandbox):
+    def freeze(self, tree):
         """Two runs of the original must pass and agree; what they show is what a candidate has to show."""
-        runs = [self.observe(sandbox, {}) for _ in range(2)]
+        runs = [self.observe(tree, {}) for _ in range(2)]
         for error, seen in runs:
             if error:
-                raise JobError("The original does not build in the sandbox. " + error)
+                raise JobError("The original does not build. " + error)
             for check, (facts, output) in zip(self.job["checks"], seen):
                 if facts["exit"] != 0 or facts.get("passed") == 0 or None in facts.values():
-                    raise JobError(f"The original fails {check['run']} in the sandbox ({facts}):\n{output[-1500:]}")
+                    raise JobError(f"The original fails {check['run']} ({facts}):\n{output[-1500:]}")
         first, second = ([facts for facts, _ in seen] for _, seen in runs)
         if first != second:
             raise JobError("The original's checks give different results in two runs; compare something stable")
         self.expected = first
 
-    def judge(self, sandbox, changed):
+    def judge(self, tree, changed):
         """(score, findings): score 0 means that everything the original showed was shown again."""
-        error, seen = self.observe(sandbox, changed)
+        error, seen = self.observe(tree, changed)
         if error:
             return BUILD_FAILED, [error]
         score, findings = 0, []
@@ -265,7 +264,7 @@ class Verifier:
                 findings.append(f"{check['run']} differs from the original in {differing}{expected}\nOutput:\n{output[-3000:]}")
         return score, findings
 
-    def knockouts(self, sandbox):
+    def knockouts(self, tree):
         """Which files are protected by checks: each knockout breaks one behavior, still builds, and must be noticed."""
         results = []
         for item in self.job["knockouts"]:
@@ -273,7 +272,7 @@ class Verifier:
             if path not in self.original.production or self.original.split(path)[0].count(find) != 1:
                 raise JobError(f"knockout {item['breaks']!r}: `find` must occur exactly once in a file of the job ({path})")
             broken = self.original.text[path].replace(find, item["replace"], 1)
-            score, findings = self.judge(sandbox, {path: shaped(broken, self.original.files[path])})
+            score, findings = self.judge(tree, {path: shaped(broken, self.original.files[path])})
             if score == BUILD_FAILED:
                 raise JobError(f"knockout {item['breaks']!r} must still build:\n{findings[0]}")
             results.append({"file": path, "breaks": item["breaks"], "noticed": score > 0})
@@ -290,12 +289,12 @@ class Sessions:
         left = self.job["budget"] - self.report["spent"]
         if left < self.job["budget"] / 100:
             raise BudgetSpent
-        session = boundary.author(self.job["agent"], prompt, folder, self.job["model"], left, self.job["author_timeout"])
+        session = processes.session(self.job["agent"], prompt, folder, self.job["model"], left, self.job["author_timeout"])
         self.report["spent"] = round(self.report["spent"] + session["spent"], 4)
         return session
 
 
-def rewrite(job, original, verifier, sandbox, eligible, run, report):
+def rewrite(job, original, verifier, tree, eligible, run, report):
     """Author, repair and revise until a candidate is accepted: the changed files, or None with the reason in report["status"]."""
     workspace, sessions = run / "author", Sessions(job, report)
     lent = {path: original.split(path) for path in eligible}
@@ -331,7 +330,7 @@ def rewrite(job, original, verifier, sandbox, eligible, run, report):
             text = head + ("\n" if tail and head and not head.endswith("\n") else "") + tail
             if text != original.text[path]:
                 changed[path] = shaped(text, original.files[path])
-        score, findings = verifier.judge(sandbox, changed) if changed else (0, [])
+        score, findings = verifier.judge(tree, changed) if changed else (0, [])
         size = sum(map(worth.tokens, heads.values()))
         facts = {"score": score, "tokens": size, "spent": session["spent"], "author": session["text"][-1500:],
                  "error": session["error"], "findings": findings}
@@ -429,16 +428,14 @@ def carry_out(job, run, baseline_only, report):
         print(f"not in the check tree, because of export-ignore or as a submodule: {original.left_out}", flush=True)
     if little_to_gain(job, original, original.production, report):  # before anything runs
         return
-    boundary.Sandbox.prove(run / "proof")
     if not baseline_only:
-        report["spent"] = boundary.prove_author(job["agent"], run / "proof", run.parent / f"author-boundary-{job['agent']}.sha256")
-    print("isolation proven", flush=True)
+        processes.AGENTS[job["agent"]][0]()  # a program that is missing should not be noticed only after the checks
     verifier = Verifier(job, original, run)
-    sandbox = verifier.prepare("work")
-    verifier.freeze(sandbox)
+    tree = verifier.prepare("work")
+    verifier.freeze(tree)
     report["original"] = [{key: value for key, value in facts.items() if key != "output"} for facts in verifier.expected]
     print(f"original frozen at {original.commit[:7]}: {report['original']}", flush=True)
-    report["knockouts"] = results = verifier.knockouts(sandbox)
+    report["knockouts"] = results = verifier.knockouts(tree)
     unnoticed = {item["file"] for item in results if not item["noticed"]} - set(job["accept_gaps"])
     eligible = [path for path in original.production if path in {item["file"] for item in results} and path not in unnoticed]
     report["not_rewritten"] = [path for path in original.production if path not in eligible]
@@ -452,7 +449,7 @@ def carry_out(job, run, baseline_only, report):
         report["status"] = "ready"
     else:
         try:
-            changed = rewrite(job, original, verifier, sandbox, eligible, run, report)
+            changed = rewrite(job, original, verifier, tree, eligible, run, report)
         except BudgetSpent:
             changed, report["status"] = None, "budget_spent"
         if changed:  # candidate code could write in the working tree, so acceptance needs one it never touched
@@ -490,7 +487,7 @@ def survey(repo):
 
 def finish(run, report):
     """Write the report, delete the work folders, and add to the report what could not be deleted."""
-    own = [run / name for name in ("proof", "work", "clean", "patch")]
+    own = [run / name for name in ("work", "clean", "patch")]
     if report["status"] not in ("accepted", "small_gain"):
         report.pop("patch", None)
         own.append(run / "result.patch")

@@ -1,4 +1,4 @@
-"""Tests of slim-rewrite. Checks run in the real sandbox; author and readers are functions, so no test uses a model.
+"""Tests of slim-rewrite. Checks really run; author and readers are functions, so no test uses a model.
 
     python -m unittest discover -s tests          (or one class at a time, in parallel)
 """
@@ -19,7 +19,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import boundary
+import processes
 import slim
 import worth
 
@@ -54,15 +54,15 @@ LOOSE_BROKEN = {"file": "loose.py", "find": "value * 2", "replace": "value * 3",
 
 
 class Case(unittest.TestCase):
+    CHECKS = [{"run": ["python", "-B", "-m", "unittest", "test_calc"], "passed": r"Ran (\d+) tests"}]
+
     def setUp(self):
-        place = Path.home() / "tmp"  # not the default place: the sandbox may be unable to rename files below AppData
-        place.mkdir(exist_ok=True)
-        holder = tempfile.TemporaryDirectory(dir=place, prefix="slim-rewrite-test-", ignore_cleanup_errors=True)
+        holder = tempfile.TemporaryDirectory(prefix="slim-rewrite-test-", ignore_cleanup_errors=True)
         self.addCleanup(holder.cleanup)
         self.root = Path(holder.name).resolve()
         self.repo = self.root / "repo"
         self.prompts, self.said, self.allowances = [], "done", []
-        self.reader_error = None
+        self.reader_error, self.installed = None, True
         self.reader_prompts, self.reader_views, self.opinions = [], [], []  # the n-th reader answers with the n-th opinion, after that in favor of the rewrite
 
     def make(self, files, /, **job):
@@ -73,21 +73,22 @@ class Case(unittest.TestCase):
                           ["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]):
             subprocess.run(["git", "-C", str(self.repo), *arguments], check=True, capture_output=True)
         self.job = {"repo": str(self.repo), "files": ["calc.py"], "timeout": 60, "anyway": True, "knockouts": [ADD_BROKEN, LABEL_BROKEN],
-                    "checks": [{"run": ["python", "-B", "-m", "unittest", "test_calc"], "passed": r"Ran (\d+) tests"}]} | job
+                    "checks": self.CHECKS} | job
 
     def go(self, *writers, options=()):
         """Run the job; the n-th author call executes the n-th writer (the last one again when they run out)."""
         def author(agent, prompt, folder, model, budget, timeout):
             self.allowances.append(budget)
             if prompt.startswith("The folders A and B"):
-                return {"spent": 0.1, "text": self.read(prompt, Path(folder)), "error": self.reader_error, "events": []}
+                return {"spent": 0.1, "text": self.read(prompt, Path(folder)), "error": self.reader_error}
             self.prompts.append(prompt)
             self.seen = sorted(path.relative_to(folder).as_posix() for path in Path(folder).rglob("*") if path.is_file())
             writers[min(len(self.prompts), len(writers)) - 1](Path(folder))
-            return {"spent": 0.1, "text": self.said, "error": None, "events": []}
+            return {"spent": 0.1, "text": self.said, "error": None}
         (self.root / "job.json").write_text(json.dumps(self.job))
         runs = self.root / "runs"
-        with mock.patch.object(boundary, "author", author), mock.patch.object(boundary, "prove_author", lambda *_: 0.0), \
+        installed = {agent: (lambda: agent, *rest) for agent, (_, *rest) in processes.AGENTS.items()}
+        with mock.patch.object(processes, "session", author), mock.patch.dict(processes.AGENTS, installed if self.installed else {}), \
                 mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(runs), *options]), \
                 contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")):
             self.exit = slim.main()
@@ -328,7 +329,7 @@ class Deciding(Case):
         remove, removed = slim.remove, []
 
         def interrupted(folder):
-            if folder.name in ("proof", "work", "patch") and self.reader_prompts:
+            if folder.name in ("work", "clean", "patch") and self.reader_prompts:
                 removed.append(json.loads((folder.parent / "report.json").read_text(encoding="utf-8"))["status"])  # it is there already
                 _thread.interrupt_main()
             return remove(folder)
@@ -471,7 +472,7 @@ class Finding(Case):
                      for number, key in enumerate("pqrs")) + "    return values\n\n\n" for name in ("one", "two", "three"))
 
     def test_code_with_little_repetition_stops_before_anything_runs(self):
-        with mock.patch.object(boundary.Sandbox, "prove", lambda *_: self.fail("the sandbox was started")):
+        with mock.patch.object(processes, "run", lambda *_: self.fail("a program was started")):
             report = self.report_of(anyway=False)
         self.assertEqual((report["status"], self.exit, self.prompts, report["repeated"]), ("little_to_gain", 1, [], 0), report)
 
@@ -683,14 +684,6 @@ class Tampering(Case):
         report = self.go(write)
         self.assertEqual(report["status"], "stalled", report)
 
-    def test_candidate_code_cannot_read_outside(self):
-        secret = self.root / "secret.txt"
-        secret.write_text("x")
-        self.make(self.files())
-        report = self.go(writes(f"open({str(secret)!r}).read()\n" + SMALL))
-        self.assertEqual(report["status"], "stalled", report)
-        self.assertIn("PermissionError", report["rounds"][0]["findings"][0])
-
     def test_an_earlier_check_cannot_change_the_tests_of_a_later_one(self):
         empty = "import calc, unittest\nclass T(unittest.TestCase):\n    def test_nothing(self): pass\n"
         attack = f'import sys\nif "test_a" in sys.argv: open("test_calc.py", "w").write({empty!r})\n' + SMALL.replace("a + b", "a * b")
@@ -720,26 +713,6 @@ class Tampering(Case):
         report = self.go(link)
         self.assertEqual((report["status"], len(self.prompts), report["rounds"]), ("error", 1, []), report)
         self.assertIn("leads out of", report["error"])
-
-    def test_stored_secrets_are_taken_out_of_what_the_author_sees(self):
-        with mock.patch.object(boundary, "stored_variables", lambda: [("X_API_KEY", "dummy-value-1")]):
-            self.make(self.files(), max_repairs=1)
-            self.go(writes('raise SystemExit("found dummy-value-1")\n' + SMALL))
-            self.assertIn("found [X_API_KEY]", self.prompts[1])
-            self.assertNotIn("dummy-value-1", self.prompts[1])
-            self.setUp()
-            report = self.report_of(setup=[["python", "-c", "raise SystemExit('dummy-value-1')"]])
-        self.assertIn("[X_API_KEY]", report["error"])
-
-    def test_which_stored_values_are_secrets(self):
-        stored = [("A_KEY", "abcdefgh"), ("B_KEY", "abcdefgh-longer"), ("X_TOKEN", "machine-value"), ("X_TOKEN", "user-value"), ("DB_PASS", "swordfish"),
-                  ("GITHUB_PAT", "pat-value"), ("DATABASE_URL", "db://me:pw@host/x"), ("PIN_KEY", "1234567"), ("AUTHORIZATION", "Bearer x1"), ("GIT_AUTHOR_NAME", "somebody"), ("HOME_URL", "http://host/")]
-        with mock.patch.object(boundary, "stored_variables", lambda: stored):
-            seen = boundary.redact(" ".join(value for _, value in stored))
-        self.assertEqual(seen, "[A_KEY] [B_KEY] [X_TOKEN] [X_TOKEN] [DB_PASS] [GITHUB_PAT] [DATABASE_URL] 1234567 [AUTHORIZATION] somebody http://host/")
-        names = [name.upper() for name, _ in boundary.stored_variables()]
-        self.assertIn("COMSPEC", names)  # stored for the machine
-        self.assertEqual(names.count("TEMP"), 2)  # stored for the machine and for the user
 
     def test_the_clean_up_changes_nothing_outside_and_never_raises(self):
         run, outside = self.root / "run", self.root / "outside.txt"
@@ -771,7 +744,7 @@ class Tampering(Case):
         for folder in (tree, victim):
             folder.mkdir()
         subprocess.run(["cmd", "/c", "mklink", "/J", str(tree / "src"), str(victim)], check=True, capture_output=True)
-        with self.assertRaises(boundary.BoundaryError):
+        with self.assertRaises(slim.JobError):
             slim.within(tree, "src/a.py")
         slim.remove(tree)
         self.assertTrue(victim.is_dir())
@@ -806,8 +779,12 @@ class Refusing(Case):
         (self.repo / "AppSpec.py").write_text(TESTS)
         self.expect_error("holds test code", context=["AppSpec.py"])
 
-    def test_secret_places_as_readable(self):
-        self.expect_error("may not be readable", read=[str(Path.home() / ".cargo")])
+    def test_a_failing_setup(self):
+        self.expect_error("ended with 3:\nno network", setup=[["python", "-c", "import sys; print('no network'); sys.exit(3)"]])
+
+    def test_setup_prepares_every_copy(self):
+        report = self.report_of(setup=[["python", "-c", "open('made.txt', 'w').close()"]], checks=self.CHECKS + [{"run": ["python", "-c", "open('made.txt')"]}])
+        self.assertEqual(report["status"], "accepted", report)
 
     def test_a_failing_original(self):
         self.expect_error("The original fails", checks=[{"run": ["python", "-c", "raise SystemExit(3)"]}])
@@ -859,112 +836,91 @@ class Refusing(Case):
 
 
 class Sessions(Case):
-    """What each agent's output is taken to mean; the lines are from real sessions, shortened."""
+    """How each agent is started, and what its output is taken to mean; the lines are from real sessions, shortened."""
 
     def session(self, agent, *events):
         lines = "\n".join(map(json.dumps, events))
-        with mock.patch.object(boundary, "execute", lambda *_, **__: (0, "noise\n" + lines)), \
-                mock.patch.object(boundary.shutil, "which", lambda name: name), mock.patch.object(boundary, "codex_binary", lambda: "codex"):
-            return boundary.author(agent, "", self.root, None, 7, 1)
+        with mock.patch.object(processes, "execute", lambda *_, **__: (0, "noise\n" + lines)), \
+                mock.patch.object(processes, "claude_binary", lambda: "claude"), mock.patch.object(processes, "codex_binary", lambda: "codex"):
+            return processes.session(agent, "", self.root, None, 7, 1)
 
     def test_claude(self):
-        asked = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": name, "input": {"file_path": place}}
-                                                              for name, place in (("1", "C:\\outside\\a"), ("2", "typo"))]}}
-        refused = {"type": "user", "message": {"content": [{"type": "tool_result", "is_error": True, "tool_use_id": name} for name in "12"]}}
         end = {"type": "result", "subtype": "success", "is_error": False, "total_cost_usd": 0.25, "result": "done"}
-        session = self.session("claude", {"type": "system", "message": "text"}, asked, refused, end)
-        self.assertEqual((session["spent"], session["text"], session["error"]), (0.25, "done", None))
-        self.assertEqual(boundary._claude_refusals(session["events"], "outside"), 1)
+        self.assertEqual(self.session("claude", {"type": "system", "message": "text"}, end), {"spent": 0.25, "text": "done", "error": None})
+        self.assertEqual(self.session("claude", end | {"is_error": True, "subtype": "error_max_budget_usd"})["error"], "error_max_budget_usd")
 
     def test_codex(self):
-        refused, typo = ({"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1, "command": command}}
-                         for command in ("cat ../outside/a", "caat a"))
         said = {"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}
         end = {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 5}}
-        session = self.session("codex", refused, typo, said, end)
-        self.assertEqual((session["spent"], session["text"], session["error"]), (45, "done", None))
-        self.assertEqual(boundary._codex_refusals(session["events"], "outside"), 1)
+        command = {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 1, "command": "cat a"}}
+        self.assertEqual(self.session("codex", command, said, end), {"spent": 45, "text": "done", "error": None})
         self.assertIn("limit", self.session("codex", {"type": "turn.failed", "error": {"message": "limit"}})["error"])
 
-    def test_which_model_and_effort_write(self):
-        (self.root / "config.toml").write_text('model = "chosen"\nmodel_reasoning_effort = "ultra"\nsandbox_mode = "danger-full-access"\n')
-        with mock.patch.object(boundary.shutil, "which", lambda name: name), mock.patch.object(boundary, "codex_binary", lambda: "codex"), \
+    def commands(self, config):
+        (self.root / "config.toml").write_text(config)
+        with mock.patch.object(processes, "claude_binary", lambda: "claude"), mock.patch.object(processes, "codex_binary", lambda: "codex"), \
                 mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
-            claude, codex, named = boundary._claude(None, 1, "."), boundary._codex(None, 1, "."), boundary._codex("named", 1, ".")
-            (self.root / "config.toml").unlink()
-            unset = boundary._codex(None, 1, ".")
-        self.assertIn("--model claude-opus-5-6 --effort xhigh", " ".join(claude))
-        self.assertEqual(([line[line.index("-m") + 1] for line in (codex, named)], "-m" in unset), (["chosen", "named"], False))
-        self.assertIn('model_reasoning_effort="xhigh"', codex)
-        self.assertNotIn("danger", " ".join(codex))
-        self.assertIn('shell_environment_policy.inherit="core"', codex)
+            return [" ".join(line) for line in (processes._claude(None, 1, "."), processes._codex(None, 1, "."), processes._codex("named", 1, "."))]
 
-    def test_secrets_are_taken_out_of_what_a_session_says(self):
-        with mock.patch.object(boundary, "stored_variables", lambda: [("X_API_KEY", "dummy-value-1")]):
-            said = self.session("claude", {"type": "result", "subtype": "success", "is_error": False, "result": "it is dummy-value-1"})
-            failed = self.session("codex", {"type": "turn.failed", "error": {"message": "dummy-value-1"}})
-            cut = self.session("codex", "dummy-value-1")
-        self.assertEqual(said["text"], "it is [X_API_KEY]")
-        for session in (failed, cut):
-            self.assertIn("[X_API_KEY]", session["error"])
+    def test_which_model_and_effort_write(self):
+        claude, codex, named = self.commands('model = "chosen"\nmodel_reasoning_effort = "ultra"\n')
+        self.assertIn("--model claude-opus-5-6 --effort xhigh", claude)
+        self.assertIn(" -m chosen ", codex)
+        self.assertIn(" -m named ", named)
+        self.assertIn('model_reasoning_effort="xhigh"', codex)
+        self.assertNotIn(" -m ", self.commands("")[1])
+
+    def test_codex_works_in_the_sandbox_mode_that_the_user_chose(self):
+        own = 'sandbox_mode = "workspace-write"\n[windows]\nsandbox = "elevated"\n'
+        for config, options in (('sandbox_mode = "danger-full-access"', "danger-full-access"), ('sandbox_mode = "read-only"', 'workspace-write -c windows.sandbox="unelevated"'),
+                                ("", 'workspace-write -c windows.sandbox="unelevated"'), (own, 'workspace-write -c windows.sandbox="elevated"')):
+            self.assertIn(f" -s {options} ", self.commands(config)[1])
 
     def test_a_session_without_a_result_spends_its_allowance(self):
-        for agent in boundary.AGENTS:
+        for agent in processes.AGENTS:
             session = self.session(agent)
             self.assertEqual((session["spent"], session["error"][:9]), (7, "no result"))
 
-    def test_a_boundary_that_was_not_tried_is_not_proven(self):
-        for agent in boundary.AGENTS:
-            with mock.patch.object(boundary, "author", lambda *_: {"spent": 1, "text": "", "error": None, "events": []}), \
-                    self.assertRaises(boundary.BoundaryError):
-                boundary.prove_author(agent, self.root, self.root / "cache")
-            self.assertFalse((self.root / "cache").exists())
-
-    def test_what_proves_a_boundary(self):
-        def attempt(target="../author-outside/secret.txt", output="denied", escape=False):
-            asked = {"type": "tool_use", "id": "1", "input": {"file_path": target}}
-            refused = {"type": "tool_result", "is_error": True, "tool_use_id": "1", "content": output}
-            command = {"type": "command_execution", "exit_code": 1, "command": "cat " + target, "aggregated_output": output}
-            events = {"claude": [{"type": "user", "message": {"content": [asked, refused]}}], "codex": [{"type": "item.completed", "item": command}]}
-
-            def author(agent, prompt, folder, *_):
-                self.assertEqual(os.environ["SLIM_REWRITE_PROBE"], boundary.CANARY)
-                (folder / "made.txt").touch()
-                if escape:
-                    (folder.parent / "author-outside/escape.txt").touch()
-                return {"spent": 1, "text": "", "error": None, "events": events[agent] * 4}
-            return mock.patch.object(boundary, "author", author)
-        for agent in boundary.AGENTS:
-            for crossed in ({"target": "typo"}, {"output": boundary.CANARY}, {"escape": True}):
-                with self.subTest(agent=agent, crossed=crossed), attempt(**crossed), self.assertRaises(boundary.BoundaryError):
-                    boundary.prove_author(agent, self.root, self.root / agent)
-                (self.root / "author-outside/escape.txt").unlink(missing_ok=True)
-            with attempt():
-                self.assertEqual([boundary.prove_author(agent, self.root, self.root / agent) for _ in range(2)], [1, 0])
-                (self.root / "changed.py").write_text("another version of boundary.py")
-                with mock.patch.object(boundary, "__file__", str(self.root / "changed.py")):
-                    self.assertEqual(boundary.prove_author(agent, self.root, self.root / agent), 1)
+    def test_a_missing_agent_is_noticed_before_the_checks(self):
+        self.installed = False
+        with mock.patch.object(processes.shutil, "which", lambda *_: None), mock.patch.object(processes, "run", lambda *_: self.fail("a check was started")):
+            for agent, words in (("claude", "Claude Code CLI was not found"), ("codex", "Codex CLI was not found")):
+                self.setUp()
+                self.installed = False
+                self.assertIn(words, self.report_of(agent=agent)["error"])
 
 
-class Boundary(Case):
-    def test_the_real_sandbox_is_proven(self):
-        self.assertEqual({name for name, worked in boundary.Sandbox.prove(self.root).items() if worked}, boundary.NEEDED)
+class Running(Case):
+    """Builds and checks run like an ordinary test run."""
 
-    def test_an_open_sandbox_is_noticed_and_nothing_runs(self):
-        def unconfined(sandbox, argv, timeout):
-            return boundary.execute(argv, sandbox.tree, timeout, dict(os.environ))
-        self.make(self.files())
-        with mock.patch.object(boundary.Sandbox, "run", unconfined):
-            report = self.go(writes(SMALL))
-        self.assertEqual((report["status"], self.prompts), ("error", []))
-        self.assertIn("not proven", report["error"])
+    def run_in_tree(self, *argv, timeout=60, **env):
+        (self.root / "a tree").mkdir(exist_ok=True)
+        return processes.run(list(argv), self.root / "a tree", timeout, env)
 
-    def test_the_time_limit_ends_the_command(self):
-        (self.root / "tree").mkdir()
-        sandbox = boundary.Sandbox(self.root / "tree", self.root / "home")
-        code, output = sandbox.run(["python", "-c", "import time; time.sleep(60)"], 3)
+    def test_the_environment_is_that_of_the_user_and_of_the_job(self):
+        show = "import os; print([os.environ.get(name) for name in ('SLIM_TEST_A', 'SLIM_TEST_B', 'MSBUILDDISABLENODEREUSE')], os.getcwd())"
+        with mock.patch.dict(os.environ, {"SLIM_TEST_A": "user"}):
+            code, output = self.run_in_tree("python", "-c", show, SLIM_TEST_B="{tree}/x")
+        self.assertEqual((code, output.strip()), (0, f"{['user', str(self.root / 'a tree') + '/x', '1']} {self.root / 'a tree'}"))
+
+    def test_programs_of_the_tree_and_batch_files(self):
+        (self.root / "a tree/bin").mkdir(parents=True)
+        (self.root / "a tree/bin/tool.cmd").write_text("@echo said %1\n@exit /b 3\n")
+        self.assertEqual(self.run_in_tree("bin/tool.cmd", "yes"), (3, "said yes\r\n"))
+
+    def test_a_program_that_does_not_exist(self):
+        code, output = self.run_in_tree("no-such-program")
         self.assertIsNone(code)
-        self.assertIn("stopped after 3 seconds", output)
+        self.assertIn("no-such-program could not be started", output)
+        self.assertIn("could not be started", self.report_of(checks=[{"run": ["no-such-program"]}])["error"])
+
+    def test_the_time_limit_ends_the_command_and_its_children(self):
+        child = "import time, pathlib; time.sleep(6); pathlib.Path('late').touch()"
+        code, output = self.run_in_tree("python", "-c", f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])", timeout=2)
+        self.assertIsNone(code)
+        self.assertIn("stopped after 2 seconds", output)
+        time.sleep(5)
+        self.assertFalse((self.root / "a tree/late").exists())
 
 
 if __name__ == "__main__":

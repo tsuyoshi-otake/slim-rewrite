@@ -55,7 +55,7 @@ change, make it, and check it. Then decide which version is better to own. Files
    lines of reading. Fewer lines in total are no advantage in themselves, and neither is a familiar style. Repeating one rule in
    several places is a cost, and so is an abstraction that joins things which change for different reasons.
 
-Do not change any file. You are not told which version is older; do not guess, it does not matter.
+Do not change any file, and look at nothing outside this folder. You are not told which version is older; do not guess, it does not matter.
 This task is complete in itself: skip any general process rules you were given, such as issues, memory files or commits.
 End with one line of JSON and nothing after it, with paths inside the folder and line numbers as they are in the files:
 {{"changes": [{{"change": "...", "A": {{"read": ["src/x.ts:10-42"], "edit": ["src/x.ts:12-14"]}}, "B": {{"read": ["src/x.ts:8-30"], "edit": ["src/x.ts:9"]}}}}],
