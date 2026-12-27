@@ -190,8 +190,8 @@ class Original:
     def damaged(self, knockout):
         """The file with the damage of a knockout, as {path: bytes}."""
         path, find = knockout["file"], knockout["find"]
-        if path not in self.production or self.split(path)[0].count(find) != 1:
-            raise JobError(f"knockout {knockout['breaks']!r}: `find` must occur exactly once in a file of the job ({path})")
+        if path not in self.production or self.split(path)[0].count(find) != 1 or knockout["replace"] == find:
+            raise JobError(f"knockout {knockout['breaks']!r}: `find` must occur exactly once in a file of the job ({path}), and `replace` must differ")
         return {path: shaped(self.text[path].replace(find, knockout["replace"], 1), self.files[path])}
 
 

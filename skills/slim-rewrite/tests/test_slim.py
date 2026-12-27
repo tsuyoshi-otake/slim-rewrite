@@ -701,6 +701,9 @@ class Structure(Case):
                 ("a.ts", "class A {\n x = 1\n load(a: string): Promise<void>\n", f"load(a: number): Promise<void> {body}", f"\n match(a) {small}\n}}", "load"),
                 ("a.ts", "class A extends B {\n", f"match(url: string) {body}", f"\n small() {small}\n}}", "match"),
                 ("a.cpp", "", f"bool Parser::match(TokenType type) {body}", f"\nint small() {small}", "match"),
+                ("a.cpp", "", f"T& O::value() & {body}", f"\nint small() {small}", "value"),
+                ("a.cpp", "", f"T&& O::value() const && {body}", f"\nint small() {small}", "value"),
+                ("a.ts", "const v = [1] as const\n", f"const go = (a) => {body}", "\n", "go"),
                 ("a.cs", "class A { ", f"void With(int x) {body}", f" void Match() {{ lock (x) {small} }} }}", "With"),
                 ("a.py", "class A:\n    @wraps(f)\n    def small(self): return 1\n    ", "async def big(self):\n" + "        a = b + c\n" * 40, "x = 1\n", "big")):
             self.assertEqual(structure.longest(path, ahead + function + after), (worth.tokens(function), name), ahead + function + after)
@@ -787,9 +790,12 @@ class Gaps(Case):
         self.assertEqual(self.go(options=["--gaps"])["knockouts"][0].get("nothing_passed"), True)
 
     def test_a_mistake_in_a_knockout_stops_the_run_before_any_check(self):
-        for find in ("no such text", "return"):
+        for find in ("no such text", "return", ADD_BROKEN["replace"]):
             self.setUp()
-            self.make(self.files(), knockouts=[LABEL_BROKEN, ADD_BROKEN | {"find": find}])
+            files = self.files()
+            if find == ADD_BROKEN["replace"]:  # it is there, but the knockout changes nothing
+                files["calc.py"] = files["calc.py"].replace(ADD_BROKEN["find"], find, 1)
+            self.make(files, knockouts=[LABEL_BROKEN, ADD_BROKEN | {"find": find}])
             report = self.go(options=["--gaps"])
             self.assertEqual((report["status"], self.exit, "original" in report), ("error", 1, False), report)
             self.assertIn("exactly once", report["error"])

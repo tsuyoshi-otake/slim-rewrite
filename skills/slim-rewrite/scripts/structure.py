@@ -56,7 +56,7 @@ def new_statement(code, place):
     """Whether a script without semicolons starts a statement with the word at `place`, the first one of its line."""
     last = code[place - 1]
     return (re.match(r"[\w\"'`@#\[]", code[place]) and (len(last) > 1 or re.match(r"[\w)\]}>]", last)) and code[place - 2] + last != "=>"
-            and code[place] not in GOES_ON - NO_NAME and last not in GOES_ON)
+            and code[place] not in GOES_ON - NO_NAME and (last not in GOES_ON or code[place - 2:place] == ["as", "const"]))
 
 
 def before(code, partner, at, language, fresh):
@@ -93,6 +93,8 @@ def is_name(word):
 
 def function_name(words, called, inside, language):
     """The name of the function whose body follows `words`, or "" when that is no function, or one without any name."""
+    while language in C_FAMILY and words[-1:] == ["&"]:  # T &value() & {
+        words = words[:-1]
     if words[-1:] and words[-1] in "=,:?&|" and language != "rs":  # a value or a type follows; Rust: where T: Copy, {
         return ""
     if language == "cs" and "where" in words:
