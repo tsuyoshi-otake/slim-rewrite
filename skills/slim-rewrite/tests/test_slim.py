@@ -588,7 +588,8 @@ class Finding(Case):
 
     def test_the_document_states_the_limits(self):
         text = (Path(slim.__file__).parent.parent / "SKILL.md").read_text(encoding="utf-8").replace(" %", "%")
-        for said in (f"files under {worth.SMALL} tokens and files over {worth.LARGE:,} characters", f"repeat at least {worth.LITTLE:.0%} of their code",
+        for said in (f"the {worth.TOP} production files", f"files under {worth.SMALL} tokens and files over {worth.LARGE:,} characters",
+                     f"at least {worth.LITTLE:.0%} of the code repeats",
                      f"the IRV fell by less than {worth.ENOUGH:.0%}, and the places to edit by less than {worth.FEWER:.0%}"):
             self.assertIn(said, text)
 
@@ -607,35 +608,40 @@ class Finding(Case):
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(self.root / "gitconfig")}):
             self.assertEqual(worth.log(self.repo, "--name-only", "--format=%s").split(), ["日本", "a.py"])
 
-    def test_the_survey_puts_code_that_changes_often_first(self):
+    def test_the_survey_puts_what_is_read_most_first(self):
         big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(6))
-        with mock.patch.object(worth, "log", lambda *_: "small.py\n" * 9 + "big.py\nother.py\n"):
-            found = worth.survey(self.root, {"never.py": big, "big.py": big, "small.py": big[:len(big) // 2]})
-        self.assertEqual([(changes, path) for *_, changes, path in found], [(9, "small.py"), (1, "big.py"), (0, "never.py")])
+        plain = "".join(f"value_{number} = call_{number}(value_{number + 1}, other_{number})\n" for number in range(150))
+        with mock.patch.object(worth, "log", lambda *_: "plain.py\n" * 9 + "half.py\n" * 3 + "big.py\nother.py\n"):
+            found = worth.survey(self.root, {"never.py": big, "big.py": big, "half.py": big[:len(big) // 2], "plain.py": plain})
+        self.assertEqual([(changes, path) for *_, changes, path in found], [(9, "plain.py"), (3, "half.py"), (1, "big.py")])
+        self.assertEqual([cost for cost, *_ in found], [size * changes for _, _, size, changes, _ in found])
+        self.assertLess(found[0][1], worth.LITTLE)  # repetition does not decide the order
 
-    def test_the_survey_names_repeated_production_code_only(self):
+    def test_the_survey_says_what_could_help(self):
+        row = r"(?m)^ +1  +\d+  +\d+\.\d%  {}  +{}\r?$"
         big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(3))
         plain = "".join(f"value_{number} = call_{number}(value_{number + 1}, other_{number})\n" for number in range(120))
         said = self.survey({"big.py": big, "tests/test_big.py": big, "small.py": self.COPIES[:300], "plain.py": plain, "notes.md": big})
-        self.assertIn("1 of 2 files", said)
-        self.assertRegex(said, r"(?m)%  +\d+  +1  big\.py\r?$")
-        self.assertNotIn("test_big", said)
+        self.assertRegex(said, r"^2 source files")
+        self.assertRegex(said, row.format(r"rewrite\?", r"big\.py"))
+        self.assertRegex(said, row.format(r"split\?", r"plain\.py"))
+        for other in ("test_big", "small.py", "notes.md", "Also"):
+            self.assertNotIn(other, said)
         self.setUp()
-        many = {f"src/{number} 日本.py": big for number in range(20)}
+        many = {f"src/{number} 日本.py": big for number in range(26)}
         said = self.survey(many | {
             "src/lib.rs": "fn plain() {}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n" + big.replace("\ndef", "\n def") + "}\n" + plain,
-            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/once.rs": "#[test]\nfn t() {}\n" + plain, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 300}, "src")
-        self.assertEqual(len(re.findall(r"(?m)%  +\d+  +1  \d+ 日本\.py\r?$", said)), 20, said)
-        self.assertRegex(said, r"(?m)%  +\d+  +1  early\.rs\r?$")  # the attribute does not end the production code
-        self.assertIn("21 of 22 files", said)  # lib.rs counts, without the repetition in its tests
-        self.assertNotIn("lib.rs", said)
-        self.assertRegex(said, r"a job would refuse them: fuzz\.rs\r?\n?$")
-        self.assertNotIn("min.js", said)
+            "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/late.rs": "#[test]\nfn t() {}\n" + big[:len(big) * 9 // 10], "src/once.rs": "#[test]\nfn t() {}\n" + plain, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 900}, "src")
+        self.assertRegex(said, r"^31 source files")
+        self.assertEqual(len(re.findall(r"(?m)^ +1 .*\.(?:py|rs)\r?$", said)), worth.TOP, said)
+        self.assertRegex(said, row.format(r"rewrite\?", r"early\.rs"))  # the attribute does not end the production code
+        self.assertRegex(said, row.format("holds tests", r"fuzz\.rs"))
+        self.assertRegex(said, row.format(r"split\?", r"lib\.rs"))  # it repeats in its tests only
+        self.assertRegex(said, r"Also repeating that much, but costing less reading: (\d+ 日本\.py(, )?){10} and 5 more\r?\n?$")
+        for other in ("tests.rs", "A.cs", "min.js", "late.rs"):  # the last costs less than those shown, and cannot be rewritten
+            self.assertNotIn(other, said)
         self.setUp()
-        self.assertIn("nothing here is worth a rewrite", self.survey({"plain.py": plain}))
-        self.setUp()
-        with mock.patch.object(worth, "survey", lambda *_: [(9 - number, share, 700, 1, f"{share}.py") for number, share in enumerate((0.05, 0.1, 0.2, 0.15))]):
-            self.assertEqual(re.findall(r"0\.\d+(?=\.py)", self.survey({"plain.py": plain})), ["0.2", "0.15", "0.1"])
+        self.assertEqual(self.survey({"notes.md": big}).strip(), f"No source file of {worth.SMALL} tokens or more changed in the last year.")
         with mock.patch.object(sys, "argv", ["slim.py", str(self.root), "--survey"]), contextlib.redirect_stdout(io.StringIO()) as out:
             out.reconfigure = lambda **_: None
             self.assertEqual(slim.main(), 1)  # no repository

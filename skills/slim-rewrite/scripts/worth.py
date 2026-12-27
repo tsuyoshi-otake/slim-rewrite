@@ -1,4 +1,4 @@
-"""Whether a rewrite is worth having: where to look for one, and which of two versions is easier to change.
+"""Whether a rewrite is worth having: which files cost the most reading, and which of two versions is easier to change.
 
 The measure is the Issue Reading Volume (IRV): the code that somebody must read to understand one change, make it and
 check it. Fewer tokens are not the goal. Measured on two real files: a rewrite that saved 8 % of the tokens raised the
@@ -17,7 +17,8 @@ RUN = 30  # tokens; shorter runs repeat in all ordinary code
 LITTLE = 0.25  # less repeated code than this is not worth a rewrite; between the two measured files
 ENOUGH, FEWER = 0.1, 0.25  # shares of the IRV, or of the places to edit, that make a gain more than small
 SMALL = 600  # tokens; the survey leaves smaller files out
-LARGE = 500_000  # characters; the survey leaves larger files out: they are generated or minified
+LARGE = 2_000_000  # characters; the survey leaves larger files out as generated; a file of 800,000 was written by hand, and read most
+TOP = 15  # files that the survey shows
 CHANGES = 3  # how many likely changes a reader works through
 SLASHES = r"/\*.*?(?:\*/|\Z)|//[^\n]*"
 # a string without its closing quote ends with the line: looking for the quote from every new start would take quadratic time
@@ -124,14 +125,14 @@ def log(repo, *arguments):
 
 
 def survey(repo, files):
-    """Where a rewrite could pay: (reading saved, share repeated, tokens, changes in a year, path), best first. `files` maps the
-    path of each production file to its text. Repeated code costs reading at every change, so the two are multiplied."""
+    """The files that cost the most reading: (tokens x changes in a year, share repeated, tokens, changes, path), highest first, without
+    files that did not change. `files` maps the path of each production file to its text. This estimates what is read again for every
+    change. Repeated code does not: it only tells whether a rewrite can help."""
     changed = Counter(log(repo, "--since=1.year", "--name-only", "--relative", "--format=").splitlines())
     found = []
     for path, text in files.items():
-        if SOURCE.search(path) and len(text) <= LARGE and tokens(text) >= SMALL:
-            share, size = repeated([(path, text)]), tokens(text)
-            found.append((round(share * size * changed[path]), share, size, changed[path], path))
+        if changed[path] and SOURCE.search(path) and len(text) <= LARGE and (size := tokens(text)) >= SMALL:
+            found.append((size * changed[path], repeated([(path, text)]), size, changed[path], path))
     return sorted(found, reverse=True)
 
 

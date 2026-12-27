@@ -1,7 +1,7 @@
 """Rewrite selected files of a Git repository so that the next change needs less reading, and accept the result only when the
 original's own checks pass and two readers, who do not know which version is new, prefer it.
 
-    python slim.py REPO --survey         where a rewrite could pay (no model use)
+    python slim.py REPO --survey         which files cost the most reading, and whether a rewrite can help (no model use)
     python slim.py JOB.json --baseline   validate the job: original checks, knockouts (no model use)
     python slim.py JOB.json              the same, then the rewrite; writes result.patch when everything passed
 
@@ -461,7 +461,7 @@ def carry_out(job, run, baseline_only, report):
 
 
 def survey(repo):
-    """Print the production files with enough repeated code to be worth a rewrite, those that cost most reading first."""
+    """Print the production files that cost the most reading, and what could lower it: a rewrite only where enough code repeats."""
     repo = Path(repo).resolve()
     files, mixed = {}, set()
     for path in git(repo, "ls-files", "-z").decode("utf-8", "replace").split("\0"):  # a name that is not UTF-8 is left out
@@ -472,16 +472,22 @@ def survey(repo):
             if any("cfg" not in found[0] for found in TEST_CODE.finditer(text)):  # a helper for tests does not make the file a test
                 mixed.add(path)
     found = worth.survey(repo, files)
-    refused = [path for _, share, _, _, path in found if path in mixed and share >= worth.LITTLE]
-    found = [item for item in found if item[4] not in mixed]
-    promising = [item for item in found if item[1] >= worth.LITTLE]
-    print(f"{len(promising)} of {len(found)} files of {worth.SMALL} tokens or more repeat at least {worth.LITTLE:.0%} of their code"
-          + ("." if promising else ": nothing here is worth a rewrite. The highest are"))
-    print("repeated  tokens  changes in a year  file")
-    for _, share, size, changes, path in promising or sorted(found, key=lambda item: -item[1])[:3]:
-        print(f"{share:8.1%}  {size:6}  {changes:17}  {path}")
-    if refused:
-        print("These repeat as much, but hold tests among the code, so they are tests or a job would refuse them:", ", ".join(refused))
+    if not found:
+        print(f"No source file of {worth.SMALL} tokens or more changed in the last year.")
+        return 0
+    print(f"{len(found)} source files of {worth.SMALL} tokens or more changed in the last year. Most reading (tokens x changes) first:")
+    print("changes  tokens  repeated  could help   file")
+    rewrites = [item for item in found if item[1] >= worth.LITTLE and item[4] not in mixed]
+    for item in found[:worth.TOP]:
+        _, share, size, changes, path = item
+        helps = "holds tests" if path in mixed else "rewrite?" if item in rewrites else "split?"
+        print(f"{changes:7}  {size:6}  {share:8.1%}  {helps:11}  {path}")
+    print(f"rewrite?     repeats at least {worth.LITTLE:.0%} of its code: is it one rule, stated many times?")
+    print("split?       repeats little, so a rewrite does not help: does a usual change need only a part of the file?")
+    print("holds tests  tests among the code, or a test file: a job refuses it")
+    if further := [item[4] for item in found[worth.TOP:] if item in rewrites]:
+        more = f" and {len(further) - 10} more" if len(further) > 10 else ""
+        print("Also repeating that much, but costing less reading:", ", ".join(further[:10]) + more)
     return 0
 
 
@@ -508,7 +514,7 @@ def finish(run, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("job", help="the job file, or with --survey the repository")
-    parser.add_argument("--survey", action="store_true", help="only list the files where a rewrite could pay")
+    parser.add_argument("--survey", action="store_true", help="only list the files that cost the most reading")
     parser.add_argument("--baseline", action="store_true", help="stop before the rewrite")
     parser.add_argument("--runs", default=str(Path.home() / "tmp/slim-rewrite"), help="where run folders are made")
     options = parser.parse_args()

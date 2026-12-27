@@ -1,8 +1,8 @@
 # slim-rewrite
 
-同じ処理が何度も書かれたファイルを見つけ、挙動を変えずに**次の変更で読む量が減る形**へ書き直すスキルです。Claude Code と Codex で使えます。Windows でそのまま動き、管理者権限、WSL、Docker は不要です。
+変更のたびに読む量が多いファイルを挙げ、そのうち同じ処理が何度も書かれたものを、挙動を変えずに**次の変更で読む量が減る形**へ書き直すスキルです。Claude Code と Codex で使えます。Windows でそのまま動き、管理者権限、WSL、Docker は不要です。
 
-*A Windows-native skill for Claude Code and Codex. It finds files that state the same rule many times, rewrites them so that the next change needs less reading, and gives you a patch only when the original's own checks still pass and two blind readers prefer the result.*
+*A Windows-native skill for Claude Code and Codex. It lists the files that cost the most reading, change after change, rewrites those that state the same rule many times, and gives you a patch only when the original's own checks still pass and two blind readers prefer the result.*
 
 ## 向いているファイルは多くありません
 
@@ -21,7 +21,10 @@
 
 ## 仕組み
 
-0. 繰り返しの割合と変更の頻度から、候補のファイルを挙げます。モデルは使わず、数秒で終わります。候補がなければここで終わりです。
+0. 「大きさ × 1 年間の変更回数」で、毎回読む量が多い順に 15 件を挙げます。モデルは使わず、数秒で終わります。それぞれに、何が効きそうかの目安が付きます。
+   - `rewrite?`: 25% 以上が繰り返しです。書き直しの候補で、この先に進むのはこれだけです。翻訳や定数の表は、同じ形が並ぶだけなので対象にしません。
+   - `split?`: 繰り返しが少なく、書き直しても効果はありません。普段の変更で一部しか使わないなら、その部分を分けるほうが効きます。これは普通のリファクタリングで、このスキルは行いません。
+   - `holds tests`: テストが混ざっているので対象外です。
 
 1. 元の commit を固定し、元のテスト結果を「正解」として記録します。
 2. 元のコードをわざと 1 か所ずつ壊し、テストが気づくかを調べます。気づかないファイルは書き直しません。
@@ -68,6 +71,7 @@ Copy-Item -Recurse -Force slim-rewrite\codex\slim-rewrite "$HOME\.codex\skills"
 
 ## 限界
 
+- **読む量の順位は目安です。** 変更のたびにファイル全体を読むと仮定しています。変更されずに読まれるだけのファイルは見つけられません。4 つのリポジトリで、AI の作業記録に残っていた「実際に読まれた量」の上位 15 件と比べると、11、10、11、7 件が一致しました。
 - **IRV は見積もりです。** 起こりそうな変更と読む行を選ぶのはモデルです。同じ変更でも測るたびに値が変わるため(上の Rust の例では、Claude で 33〜51% 減)、必ず 2 回の合計で判断します。どちらが新しいかは伝えませんが、コードの内容から推測されることはあります。
 - **同じと言えるのは、テストが見ている挙動だけです。** 性能、メモリ、見た目は、テストしていなければ分かりません。patch は中身を読んでから適用してください。
 - **AI が書いたコードを、そのまま PC で動かします。** 間違いがあれば、コピーの外のファイルや設定を変えることもありえます。普段からテストを動かしているリポジトリにだけ使ってください。

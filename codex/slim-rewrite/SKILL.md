@@ -1,6 +1,6 @@
 ---
 name: slim-rewrite
-description: Find and rewrite source files that state the same rule many times, so that the next change needs less reading (IRV), with the same behavior, natively on Windows (Rust, C#/WinForms, C++/MSBuild, Node, Python). A separate codex exec session writes without the tests, the checks run directly on this PC like an ordinary test run, and there is a patch only when the original's own checks pass and two blind readers prefer the result. Use only when the user explicitly asks to shrink or slim existing code this way ("slim-rewrite", "コードを短く書き直して", "nanolize みたいに") or invokes $slim-rewrite. Not for ordinary refactoring, cleanup of a diff or bug fixes.
+description: List the source files that cost the most reading (IRV), change after change, and rewrite those that state the same rule many times, so that the next change needs less reading, with the same behavior, natively on Windows (Rust, C#/WinForms, C++/MSBuild, Node, Python). A separate codex exec session writes without the tests, the checks run directly on this PC like an ordinary test run, and there is a patch only when the original's own checks pass and two blind readers prefer the result. Use only when the user explicitly asks to shrink or slim existing code this way ("slim-rewrite", "コードを短く書き直して", "nanolize みたいに") or invokes $slim-rewrite. Not for ordinary refactoring, cleanup of a diff or bug fixes.
 ---
 
 # Slim rewrite (Codex)
