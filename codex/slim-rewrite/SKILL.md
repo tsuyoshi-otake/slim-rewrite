@@ -9,7 +9,7 @@ The procedure, the job file, the recipes and the scripts have one owner, shared 
 
 1. Read `~/.claude/skills/slim-rewrite/SKILL.md` completely and follow it. If it is missing, stop and say so; do not rebuild the scripts.
 2. Always set `"agent": "codex"` in the job file. Do not use Claude as the author from here.
-3. Set `"model"` only when the user names one. The author uses the `model` from `config.toml` at effort `xhigh`; of the other settings in that file only `sandbox_mode` applies to it.
+3. Set `"model"` only when the user names one. The author uses the `model` from `config.toml` at effort `xhigh`; of the other settings in that file only `sandbox_mode` and `[windows] sandbox` apply to it.
 
 What differs in Codex:
 

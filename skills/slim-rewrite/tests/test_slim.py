@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -87,7 +88,7 @@ class Case(unittest.TestCase):
             return {"spent": 0.1, "text": self.said, "error": None}
         (self.root / "job.json").write_text(json.dumps(self.job))
         runs = self.root / "runs"
-        installed = {agent: (lambda: agent, *rest) for agent, (_, *rest) in processes.AGENTS.items()}
+        installed = {agent: (lambda *_: [agent], *rest) for agent, (_, *rest) in processes.AGENTS.items()}
         with mock.patch.object(processes, "session", author), mock.patch.dict(processes.AGENTS, installed if self.installed else {}), \
                 mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(runs), *options]), \
                 contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")):
@@ -888,6 +889,11 @@ class Sessions(Case):
                 self.setUp()
                 self.installed = False
                 self.assertIn(words, self.report_of(agent=agent)["error"])
+            self.setUp()
+            self.installed = False
+            (self.root / "config.toml").write_text("model = ")
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+                self.assertIn("TOMLDecodeError", self.report_of(agent="codex")["error"])
 
 
 class Running(Case):
@@ -899,14 +905,71 @@ class Running(Case):
 
     def test_the_environment_is_that_of_the_user_and_of_the_job(self):
         show = "import os; print([os.environ.get(name) for name in ('SLIM_TEST_A', 'SLIM_TEST_B', 'MSBUILDDISABLENODEREUSE')], os.getcwd())"
-        with mock.patch.dict(os.environ, {"SLIM_TEST_A": "user"}):
-            code, output = self.run_in_tree("python", "-c", show, SLIM_TEST_B="{tree}/x")
+        with mock.patch.dict(os.environ, {"SLIM_TEST_A": "user", "SLIM_TEST_B": "user"}):
+            code, output = self.run_in_tree("python", "-c", show, Slim_Test_B="{tree}/x")
         self.assertEqual((code, output.strip()), (0, f"{['user', str(self.root / 'a tree') + '/x', '1']} {self.root / 'a tree'}"))
 
     def test_programs_of_the_tree_and_batch_files(self):
         (self.root / "a tree/bin").mkdir(parents=True)
         (self.root / "a tree/bin/tool.cmd").write_text("@echo said %1\n@exit /b 3\n")
         self.assertEqual(self.run_in_tree("bin/tool.cmd", "yes"), (3, "said yes\r\n"))
+
+    def test_the_folder_of_the_caller_does_not_count(self):
+        for folder in ("a tree", "caller", "on path"):
+            (self.root / folder / "bin").mkdir(parents=True)
+        for made in ("a tree/bin/app.exe", "a tree/own.exe", "caller/bin/app.exe", "caller/bin/other.exe", "caller/own.exe", "caller/tool.exe", "on path/tool.exe", "on path/own.exe"):
+            (self.root / made).touch()
+        tree, path = self.root / "a tree", os.pathsep.join([".", str(self.root / "on path")])
+        with contextlib.chdir(self.root / "caller"), mock.patch.dict(os.environ):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            found = [processes.program(name, tree, path) for name in ("bin/app.exe", "bin/app", "own", "tool", "bin/other.exe", str(self.root / "caller/tool.exe"))]
+        self.assertEqual([Path(name).relative_to(self.root).as_posix().lower() for name in found],
+                         ["a tree/bin/app.exe", "a tree/bin/app.exe", "a tree/own.exe", "on path/tool.exe", "a tree/bin/other.exe", "caller/tool.exe"])
+        for folder, name in (("caller", "hostname.exe"), ("a tree", "whoami.exe")):
+            shutil.copy(Path(os.environ["SystemRoot"]) / "System32" / name, self.root / folder / "bin/app.exe")
+        with contextlib.chdir(self.root / "caller"):
+            code, output = self.run_in_tree("bin/app.exe")
+        self.assertEqual((code, "\\" in output), (0, True), output)  # whoami names the domain, too
+        shutil.copy(self.root / "a tree/bin/app.exe", self.root / "on path/only.exe")
+        self.assertEqual(self.run_in_tree("only", Path=str(self.root / "on path"))[0], 0)  # the job may set PATH, in any case of letters
+
+    def test_a_process_left_in_the_background_is_not_waited_for(self):
+        start = time.perf_counter()
+        child = "import subprocess, sys; print('done', flush=True); subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'])"
+        self.assertEqual(self.run_in_tree("python", "-c", child), (0, "done\r\n"))
+        self.assertLess(time.perf_counter() - start, 9)
+
+    def test_an_interrupt_ends_the_command(self):
+        late = "import time, pathlib; time.sleep(4); pathlib.Path('late').touch()"
+        wait, waits = subprocess.Popen.wait, []
+
+        def interrupted(process, timeout=None):
+            waits.append(timeout)
+            if len(waits) == 1:
+                raise KeyboardInterrupt
+            return wait(process, timeout)
+        with mock.patch.object(subprocess.Popen, "wait", interrupted), self.assertRaises(KeyboardInterrupt):
+            self.run_in_tree("python", "-c", late)
+        time.sleep(5)
+        self.assertFalse((self.root / "a tree/late").exists())
+
+    def test_much_input_and_output(self):
+        with contextlib.chdir(self.root):
+            code, output = processes.execute([sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read() * 3)"], self.root, 60, stdin=b"x" * 3_000_000)
+        self.assertEqual((code, len(output)), (0, 9_000_000))
+
+    def test_python_does_not_take_old_bytecode(self):
+        (self.root / "a tree").mkdir()
+        seen = []
+        patched = mock.patch.dict(os.environ)
+        patched.start()
+        self.addCleanup(patched.stop)
+        os.environ.pop("PYTHONDONTWRITEBYTECODE", None)
+        for number in range(3):
+            (self.root / "a tree/part.py").write_text(f"value = {number}\n")
+            os.utime(self.root / "a tree/part.py", (1_700_000_000, 1_700_000_000))
+            seen.append(self.run_in_tree("python", "-c", "import part; print(part.value)")[1].strip())
+        self.assertEqual(seen, ["0", "1", "2"])
 
     def test_a_program_that_does_not_exist(self):
         code, output = self.run_in_tree("no-such-program")

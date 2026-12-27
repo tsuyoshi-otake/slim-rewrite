@@ -429,7 +429,7 @@ def carry_out(job, run, baseline_only, report):
     if little_to_gain(job, original, original.production, report):  # before anything runs
         return
     if not baseline_only:
-        processes.AGENTS[job["agent"]][0]()  # a program that is missing should not be noticed only after the checks
+        processes.AGENTS[job["agent"]][0](job["model"], job["budget"], run)  # so that a missing program or a broken setting is not noticed only after the checks
     verifier = Verifier(job, original, run)
     tree = verifier.prepare("work")
     verifier.freeze(tree)

@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
+import threading
 import tomllib
 
 CLAUDE_FLAGS = ("--restricted", "--strict-mcp-config", "--tools", "Read,Write,Edit,Glob,Grep", "--permission-mode", "acceptEdits",
@@ -19,7 +21,9 @@ CODEX_FLAGS = ("--ignore-user-config", "--ignore-rules", "--ephemeral", "--json"
                  for part in ("--disable", feature)),
                "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", "project_doc_max_bytes=0")
 CLAUDE_MODEL, EFFORT = "claude-opus-5-6", "xhigh"  # the effort is for both agents
-CHECK_ENVIRONMENT = {"MSBUILDDISABLENODEREUSE": "1"}  # a build process that stays would hold the check tree open
+CHECK_ENVIRONMENT = {"MSBUILDDISABLENODEREUSE": "1",  # a build process that stays would hold the copy open
+                     "PYTHONDONTWRITEBYTECODE": "1"}  # Python takes old bytecode for a file changed within a second to the same size
+LAST_OUTPUT = 3  # seconds to wait for the end of the output of a program that has ended
 
 
 def decode(raw):
@@ -30,23 +34,40 @@ def decode(raw):
 
 
 def execute(argv, cwd, timeout, env=None, stdin=b""):
-    """Run argv and return (exit code, output); the code is None when the time limit ended it, children included."""
-    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    try:
-        output, _ = process.communicate(stdin, timeout)
-        return process.returncode, decode(output)
-    except subprocess.TimeoutExpired:
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
-        output, _ = process.communicate()
-        return None, decode(output) + f"\n[stopped after {timeout} seconds]"
+    """Run argv and return (exit code, output); the code is None when the time limit ended it, children included. A process that it leaves
+    in the background may hold the output open: what that writes later is not waited for."""
+    chunks = []
+    with tempfile.TemporaryFile() as given:
+        given.write(stdin)
+        given.seek(0)
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        reader = threading.Thread(target=lambda: chunks.extend(iter(lambda: process.stdout.read1(65536), b"")), daemon=True)
+        reader.start()
+        note = ""
+        try:
+            process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            note = f"\n[stopped after {timeout} seconds]"
+        finally:  # also when the user interrupts: a model session must not go on
+            if process.poll() is None:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+                process.wait()
+        reader.join(LAST_OUTPUT)
+    return None if note else process.returncode, decode(b"".join(chunks)) + note
+
+
+def program(name, tree, path):
+    """The file of a job's program: in the copy, else on PATH. The folder that this script was started in does not count, though Windows
+    would look there: it can be the user's repository, and a check of the build in there says nothing about the copy."""
+    folders = [tree] + ([] if os.path.dirname(name) else [Path(folder) for folder in path.split(os.pathsep) if os.path.isabs(folder)])
+    return next(filter(None, (shutil.which(str(folder / name)) for folder in folders)), str(tree / name))
 
 
 def run(argv, tree, timeout, env):
     """Run one command of the job in a check tree. The code is None, too, when there is no such program."""
-    program = shutil.which(argv[0]) or str(tree / argv[0])
-    given = {key: value.replace("{tree}", str(tree)) for key, value in env.items()}
+    env = os.environ | CHECK_ENVIRONMENT | {key.upper(): str(value).replace("{tree}", str(tree)) for key, value in env.items()}
     try:
-        return execute([program, *argv[1:]], tree, timeout, os.environ | CHECK_ENVIRONMENT | given)
+        return execute([program(argv[0], tree, env.get("PATH", "")), *argv[1:]], tree, timeout, env)
     except OSError as error:
         return None, f"{argv[0]} could not be started: {error}"
 
@@ -74,7 +95,7 @@ def codex_binary():
 def codex_settings():
     """What the user chose for Codex: (model or None, options for its sandbox mode). Other settings, such as plugins and hooks, do not apply here."""
     config = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
-    settings = tomllib.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+    settings = tomllib.loads(config.read_text(encoding="utf-8-sig")) if config.is_file() else {}
     if settings.get("sandbox_mode") == "danger-full-access":
         return settings.get("model"), ["-s", "danger-full-access"]
     # an author must be able to write, and on Windows this mode is read-only unless a kind of sandbox is named
@@ -108,14 +129,14 @@ def _codex_end(events):
                     "text": said[-1] if said else "", "error": json.dumps(end.get("error")) if end["type"] == "turn.failed" else None}
 
 
-# the program, command(model, budget, folder), end(events), the unit of `spent`, and a default budget in that unit
-AGENTS = {"claude": (claude_binary, _claude, _claude_end, "USD", 5.0),
-          "codex": (codex_binary, _codex, _codex_end, "uncached tokens", 500_000)}
+# command(model, budget, folder), end(events), the unit of `spent`, and a default budget in that unit
+AGENTS = {"claude": (_claude, _claude_end, "USD", 5.0),
+          "codex": (_codex, _codex_end, "uncached tokens", 500_000)}
 
 
 def session(agent, prompt, folder, model, budget, timeout):
     """One session of an author or a reader in `folder`: what it spent, its final text, and the error if it ended in one."""
-    _, command, end, *_ = AGENTS[agent]
+    command, end, *_ = AGENTS[agent]
     code, output = execute(command(model, budget, folder), folder, timeout, stdin=prompt.encode("utf-8"))
     events = []
     for line in output.splitlines():
