@@ -2,11 +2,12 @@
 original's own checks pass and two readers, who do not know which version is new, prefer it.
 
     python slim.py REPO --survey         which files cost the most reading, and whether a rewrite can help (no model use)
+    python slim.py JOB.json --gaps       which damage the checks do not notice (no model use)
     python slim.py JOB.json --baseline   validate the job: original checks, knockouts (no model use)
     python slim.py JOB.json              the same, then the rewrite; writes result.patch when everything passed
 
-The job file is described in ../SKILL.md. The repository is only read. The exit status is 0 for "ready" and
-"accepted" and 1 for every other final status, which report.json explains. Only "accepted" and "small_gain" have a patch.
+The job file is described in ../SKILL.md. The repository is only read. The exit status is 0 for "ready", "accepted", "gaps" and
+"no_gaps" and 1 for every other final status, which report.json explains. Only "accepted" and "small_gain" have a patch.
 """
 import argparse
 import codecs
@@ -28,6 +29,7 @@ import tempfile
 import time
 
 import processes
+import structure
 import worth
 
 TEST_FILE = re.compile(r"(^|/)(tests?|specs?|__tests__|e2e)/|(^|/)(test_|tests?\.)|[._-](test|spec)s?\.|(?-i:[a-z0-9.]Tests?[./])", re.I)
@@ -185,6 +187,13 @@ class Original:
         cut = found.start() if found else len(self.text[path])
         return self.text[path][:cut], self.text[path][cut:]
 
+    def damaged(self, knockout):
+        """The file with the damage of a knockout, as {path: bytes}."""
+        path, find = knockout["file"], knockout["find"]
+        if path not in self.production or self.split(path)[0].count(find) != 1:
+            raise JobError(f"knockout {knockout['breaks']!r}: `find` must occur exactly once in a file of the job ({path})")
+        return {path: shaped(self.text[path].replace(find, knockout["replace"], 1), self.files[path])}
+
 
 class Verifier:
     """Owns the check trees and the frozen results of the original."""
@@ -252,7 +261,9 @@ class Verifier:
 
     def judge(self, tree, changed):
         """(score, findings): score 0 means that everything the original showed was shown again."""
-        error, seen = self.observe(tree, changed)
+        return self.compare(*self.observe(tree, changed))
+
+    def compare(self, error, seen):
         if error:
             return BUILD_FAILED, [error]
         score, findings = 0, []
@@ -265,18 +276,15 @@ class Verifier:
         return score, findings
 
     def knockouts(self, tree):
-        """Which files are protected by checks: each knockout breaks one behavior, still builds, and must be noticed."""
-        results = []
+        """Which files are protected by checks: each knockout breaks one behavior, still builds, and must be noticed. One that only
+        crashes is noticed, too, so it is marked when no test passed or the time ran out."""
         for item in self.job["knockouts"]:
-            path, find = item["file"], item["find"]
-            if path not in self.original.production or self.original.split(path)[0].count(find) != 1:
-                raise JobError(f"knockout {item['breaks']!r}: `find` must occur exactly once in a file of the job ({path})")
-            broken = self.original.text[path].replace(find, item["replace"], 1)
-            score, findings = self.judge(tree, {path: shaped(broken, self.original.files[path])})
-            if score == BUILD_FAILED:
-                raise JobError(f"knockout {item['breaks']!r} must still build:\n{findings[0]}")
-            results.append({"file": path, "breaks": item["breaks"], "noticed": score > 0})
-        return results
+            error, seen = self.observe(tree, self.original.damaged(item))
+            if error:
+                raise JobError(f"knockout {item['breaks']!r} must still build:\n{error}")
+            noticed = self.compare(error, seen)[0] > 0
+            nothing_ran = noticed and any(facts["exit"] is None or facts.get("passed") == 0 for facts, _ in seen)
+            yield {"file": item["file"], "breaks": item["breaks"], "noticed": noticed} | ({"nothing_passed": True} if nothing_ran else {})
 
 
 class Sessions:
@@ -420,7 +428,7 @@ def little_to_gain(job, original, paths, report):
     return True
 
 
-def carry_out(job, run, baseline_only, report):
+def carry_out(job, run, until, report):
     original = Original(job)
     report |= {"commit": original.commit, "repo": str(original.repo), "agent": job["agent"], "unit": job["unit"]}
     if original.left_out:
@@ -428,24 +436,34 @@ def carry_out(job, run, baseline_only, report):
         print(f"not in the check tree, because of export-ignore or as a submodule: {original.left_out}", flush=True)
     if little_to_gain(job, original, original.production, report):  # before anything runs
         return
-    if not baseline_only:
+    for item in job["knockouts"]:
+        original.damaged(item)  # raises here, not only after the other knockouts have run
+    if until == "patch":
         processes.AGENTS[job["agent"]][0](job["model"], job["budget"], run)  # so that a missing program or a broken setting is not noticed only after the checks
     verifier = Verifier(job, original, run)
     tree = verifier.prepare("work")
     verifier.freeze(tree)
     report["original"] = [{key: value for key, value in facts.items() if key != "output"} for facts in verifier.expected]
     print(f"original frozen at {original.commit[:7]}: {report['original']}", flush=True)
-    report["knockouts"] = results = verifier.knockouts(tree)
+    report["knockouts"] = results = []
+    for item in verifier.knockouts(tree):
+        results.append(item)
+        if not item["noticed"]:
+            print(f"no check notices: {item['file']}: {item['breaks']}", flush=True)
+        elif "nothing_passed" in item:
+            print(f"noticed, but no test passed or the time ran out, so it may only have crashed: {item['file']}: {item['breaks']}", flush=True)
     unnoticed = {item["file"] for item in results if not item["noticed"]} - set(job["accept_gaps"])
     eligible = [path for path in original.production if path in {item["file"] for item in results} and path not in unnoticed]
     report["not_rewritten"] = [path for path in original.production if path not in eligible]
     report["tokens_before"] = sum(worth.tokens(original.split(path)[0]) for path in eligible)
     print(f"{sum(item['noticed'] for item in results)} of {len(results)} knockouts noticed; eligible: {eligible}", flush=True)
-    if not eligible:
+    if until == "gaps":
+        report["status"] = "no_gaps" if all(item["noticed"] for item in results) else "gaps"
+    elif not eligible:
         report["status"] = "nothing_protected"
     elif little_to_gain(job, original, eligible, report):
         return  # what repeats is in files that may not be rewritten
-    elif baseline_only:
+    elif until == "baseline":
         report["status"] = "ready"
     else:
         try:
@@ -461,12 +479,12 @@ def carry_out(job, run, baseline_only, report):
 
 
 def survey(repo):
-    """Print the production files that cost the most reading, and what could lower it: a rewrite only where enough code repeats."""
+    """Print the production files that cost the most reading, what could lower it, and the parts of the repository that import each other."""
     repo = Path(repo).resolve()
     files, mixed = {}, set()
     for path in git(repo, "ls-files", "-z").decode("utf-8", "replace").split("\0"):  # a name that is not UTF-8 is left out
         if worth.SOURCE.search(path) and not TEST_FILE.search(path) and (repo / path).is_file():
-            text = (repo / path).read_bytes().decode("utf-8", "replace").replace("\r\n", "\n")
+            text = (repo / path).read_bytes().decode("utf-8-sig", "replace").replace("\r\n", "\n")
             text = worth.without_tests(text) if path.endswith(".rs") else text
             files[path] = text
             if any("cfg" not in found[0] for found in TEST_CODE.finditer(text)):  # a helper for tests does not make the file a test
@@ -476,18 +494,27 @@ def survey(repo):
         print(f"No source file of {worth.SMALL} tokens or more changed in the last year.")
         return 0
     print(f"{len(found)} source files of {worth.SMALL} tokens or more changed in the last year. Most reading (tokens x changes) first:")
-    print("changes  tokens  repeated  could help   file")
+    print("changes  tokens  repeated  could help   file (tokens of its longest function)")
     rewrites = [item for item in found if item[1] >= worth.LITTLE and item[4] not in mixed]
     for item in found[:worth.TOP]:
         _, share, size, changes, path = item
         helps = "holds tests" if path in mixed else "rewrite?" if item in rewrites else "split?"
-        print(f"{changes:7}  {size:6}  {share:8.1%}  {helps:11}  {path}")
+        length, name = structure.longest(path, files[path])
+        print(f"{changes:7}  {size:6}  {share:8.1%}  {helps:11}  {path}" + (f" ({name} {length})" if name else ""))
     print(f"rewrite?     repeats at least {worth.LITTLE:.0%} of its code: is it one rule, stated many times?")
     print("split?       repeats little, so a rewrite does not help: does a usual change need only a part of the file?")
     print("holds tests  tests among the code, or a test file: a job refuses it")
     if further := [item[4] for item in found[worth.TOP:] if item in rewrites]:
         more = f" and {len(further) - 10} more" if len(further) > 10 else ""
         print("Also repeating that much, but costing less reading:", ", ".join(further[:10]) + more)
+    circles = structure.circles(structure.links(files))
+    if circles:
+        print("Parts that import each other in a circle (C#: namespaces, Rust: modules, JavaScript and TypeScript: folders): does a piece belong elsewhere?")
+    for count, way in circles[:5]:
+        steps = " -> ".join(f"{part} ({PurePosixPath(path).name})" for part, path in way)
+        print(f"  {count} parts, the shortest circle: {steps} -> {way[0][0]}")
+    if len(circles) > 5:
+        print(f"  and {len(circles) - 5} more groups")
     return 0
 
 
@@ -514,8 +541,10 @@ def finish(run, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("job", help="the job file, or with --survey the repository")
-    parser.add_argument("--survey", action="store_true", help="only list the files that cost the most reading")
-    parser.add_argument("--baseline", action="store_true", help="stop before the rewrite")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--survey", action="store_true", help="only list the files that cost the most reading, and parts that import each other in a circle")
+    only.add_argument("--gaps", action="store_true", help="only list the knockouts that no check notices")
+    only.add_argument("--baseline", action="store_true", help="stop before the rewrite")
     parser.add_argument("--runs", default=str(Path.home() / "tmp/slim-rewrite"), help="where run folders are made")
     options = parser.parse_args()
     sys.stdout.reconfigure(errors="replace")
@@ -530,7 +559,7 @@ def main():
     interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN) or signal.SIG_DFL  # only carry_out can be interrupted: a run folder always gets its report
     try:
         try:
-            job = load(options.job)
+            job = load(options.job) | ({"anyway": True} if options.gaps else {})  # tests can miss damage in any file
             repo = Path(job["repo"]).resolve()
             folder = Path(options.runs).resolve() / f"{repo.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
             if folder.is_relative_to(repo):
@@ -538,7 +567,7 @@ def main():
             folder.mkdir(parents=True)
             run = folder  # only from here on is it this run's own, to report in and to clean up
             signal.signal(signal.SIGINT, interrupt)
-            carry_out(job, run, options.baseline, report)
+            carry_out(job, run, "gaps" if options.gaps else "baseline" if options.baseline else "patch", report)
         finally:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (Exception, KeyboardInterrupt) as error:  # whatever went wrong, the run ends with a status and a report, and without work folders
@@ -549,7 +578,7 @@ def main():
     finally:
         signal.signal(signal.SIGINT, interrupt)
     print("status:", report["status"], report.get("error", ""))
-    return 0 if report["status"] in ("ready", "accepted") else 1
+    return 0 if report["status"] in ("ready", "accepted", "gaps", "no_gaps") else 1
 
 
 if __name__ == "__main__":

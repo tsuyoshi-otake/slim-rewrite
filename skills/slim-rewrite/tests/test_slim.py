@@ -22,6 +22,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import processes
 import slim
+import structure
 import worth
 
 CALC = '''def add(a, b):
@@ -91,8 +92,10 @@ class Case(unittest.TestCase):
         installed = {agent: (lambda *_: [agent], *rest) for agent, (_, *rest) in processes.AGENTS.items()}
         with mock.patch.object(processes, "session", author), mock.patch.dict(processes.AGENTS, installed if self.installed else {}), \
                 mock.patch.object(sys, "argv", ["slim.py", str(self.root / "job.json"), "--runs", str(runs), *options]), \
-                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")):
+                contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), "utf-8")) as out:
             self.exit = slim.main()
+        out.flush()
+        self.printed = out.buffer.getvalue().decode()
         reports = list(runs.glob("*/report.json"))
         self.run_folder = reports[0].parent
         return json.loads(reports[0].read_text(encoding="utf-8"))
@@ -117,6 +120,14 @@ class Case(unittest.TestCase):
     def report_of(self, **job):
         self.make(self.files(), **job)
         return self.go(writes(SMALL))
+
+    def survey(self, files, folder=""):
+        self.make(files)
+        out = io.TextIOWrapper(io.BytesIO(), "utf-8")
+        with mock.patch.object(sys, "argv", ["slim.py", str(self.repo / folder), "--survey"]), contextlib.redirect_stdout(out):
+            self.assertEqual(slim.main(), 0)
+        out.flush()
+        return out.buffer.getvalue().decode()
 
     def files(self):
         return {"calc.py": CALC, "loose.py": LOOSE, "test_calc.py": TESTS}
@@ -578,14 +589,6 @@ class Finding(Case):
         self.make(self.files() | {"calc.py": CALC + "# --- tests\n" + self.COPIES}, anyway=False, tests_from="# --- tests")
         self.assertEqual(self.go()["status"], "little_to_gain")
 
-    def survey(self, files, folder=""):
-        self.make(files)
-        out = io.TextIOWrapper(io.BytesIO(), "utf-8")
-        with mock.patch.object(sys, "argv", ["slim.py", str(self.repo / folder), "--survey"]), contextlib.redirect_stdout(out):
-            self.assertEqual(slim.main(), 0)
-        out.flush()
-        return out.buffer.getvalue().decode()
-
     def test_the_document_states_the_limits(self):
         text = (Path(slim.__file__).parent.parent / "SKILL.md").read_text(encoding="utf-8").replace(" %", "%")
         for said in (f"the {worth.TOP} production files", f"files under {worth.SMALL} tokens and files over {worth.LARGE:,} characters",
@@ -618,7 +621,7 @@ class Finding(Case):
         self.assertLess(found[0][1], worth.LITTLE)  # repetition does not decide the order
 
     def test_the_survey_says_what_could_help(self):
-        row = r"(?m)^ +1  +\d+  +\d+\.\d%  {}  +{}\r?$"
+        row = r"(?m)^ +1  +\d+  +\d+\.\d%  {}  +{}(?: \(\w+ \d+\))?\r?$"
         big = "".join(self.COPIES.replace("rule_", f"rule_{number}_") for number in range(3))
         plain = "".join(f"value_{number} = call_{number}(value_{number + 1}, other_{number})\n" for number in range(120))
         said = self.survey({"big.py": big, "tests/test_big.py": big, "small.py": self.COPIES[:300], "plain.py": plain, "notes.md": big})
@@ -633,7 +636,7 @@ class Finding(Case):
             "src/lib.rs": "fn plain() {}\n#[cfg(test)]\n#[allow(dead_code)]\nmod tests {\n" + big.replace("\ndef", "\n def") + "}\n" + plain,
             "src/early.rs": "#[cfg(test)]\nuse a::b;\n#[cfg(test)]\nfn helper() {}\n" + big, "src/fuzz.rs": "#[test]\nfn t() {}\n" + big, "src/late.rs": "#[test]\nfn t() {}\n" + big[:len(big) * 9 // 10], "src/once.rs": "#[test]\nfn t() {}\n" + plain, "src/tests.rs": big, "src/App.Tests/A.cs": big, "src/min.js": big * 900}, "src")
         self.assertRegex(said, r"^31 source files")
-        self.assertEqual(len(re.findall(r"(?m)^ +1 .*\.(?:py|rs)\r?$", said)), worth.TOP, said)
+        self.assertEqual(len(re.findall(r"(?m)^ +1 .*\.(?:py|rs)(?: \(\w+ \d+\))?\r?$", said)), worth.TOP, said)
         self.assertRegex(said, row.format(r"rewrite\?", r"early\.rs"))  # the attribute does not end the production code
         self.assertRegex(said, row.format("holds tests", r"fuzz\.rs"))
         self.assertRegex(said, row.format(r"split\?", r"lib\.rs"))  # it repeats in its tests only
@@ -646,6 +649,154 @@ class Finding(Case):
             out.reconfigure = lambda **_: None
             self.assertEqual(slim.main(), 1)  # no repository
         self.assertIn("status: error git ls-files", out.getvalue())
+
+
+class Structure(Case):
+    BODY = "{ " + "a = b + c; " * 40 + "}"
+
+    def test_the_longest_function_is_found_in_every_kind_of_language(self):
+        body, small, line = self.BODY, "{ return 1; }", self.BODY[2:-2]
+        for path, ahead, function, after, name in (
+                ("a.cs", 'namespace N;\npublic sealed class Worker(ILog log) : Base(log) {\n int P { get; set; }\n void Small() { }\n ',
+                 f'[Obsolete("x")] protected override async Task<List<int>> RunAsync<T>(T x) where T : class, new() where U : struct {body}', " }", "RunAsync"),
+                ("a.cs", "class A { ", f"private static (int a, int b) Pair(int x) {body}", " }", "Pair"),
+                ("a.cs", "class A : B { ", f"void Click(object sender, EventArgs e) {body}", f" void Small() {small} }}", "Click"),
+                ("a.cs", "class A { ", f"[X] static byte[] Encode(byte[] data) {body}", f" object Small() {small} }}", "Encode"),
+                ("a.cs", 'class A { string s = @"\\"; string r = """\n { " {\n"""; ', f"int Size {{ get {{ if (x) {body} }} }}", f" void Small() {small} }}", "Size"),
+                ("a.cs", "class A { ", f"int Kind => Make(1) switch {body}", "; }", "Kind"),
+                ("a.cs", "class A { ", f"static bool operator ==(A a, A b) {body}", " }", "operator"),
+                ("a.cs", f"class A {{ static A() {{ x.Done += (s, e) => {small}; }} ", f"Func<int, int> f = x => {body}", "; }", "f"),
+                ("a.rs", "impl<T: Fn(u8)> Foo for Bar<T> { ", f"#[inline(always)] pub(crate) fn go(&self, r: &'a str) -> Result<(), E> {body}", f" fn small() {small} }}", "go"),
+                ("a.rs", "#[derive(Debug)] struct A { x: u8 }\nmod inner { ", f"pub fn deep() {body}", " }", "deep"),
+                ("a.rs", "impl A { ", f'unsafe extern "system" fn procedure(h: HWND) -> [u8; 32] {body}', f" fn small() {small} }}", "procedure"),
+                ("a.rs", "", f"fn go<T: Into<Vec<u8>>>(f: impl Fn(u8)) -> impl Iterator<Item = u8>\nwhere\n T: Fn(u8) -> u8,\n{body}", f"\nfn small() {small}", "go"),
+                ("a.rs", "impl Default for A { ", f"fn default() -> Self {body}", " } static T: [A; 1] = [A { x: 1 }];", "default"),
+                ("a.ts", "export class A { private x = { a: 1 }; ", f"async load(a: string): Promise<void> {body}", " }", "load"),
+                ("a.ts", "", f"export const go = async (a: number) => {body}", f";\nfunction small() {small}", "go"),
+                ("a.ts", "const all = { a: 1, ", f"load: async (a) => {body}", f", small() {small} }};", "load"),
+                ("a.tsx", "", f"export function Button({{ label, onClick }}: Props) {body}", "\nlet x;", "Button"),
+                ("a.ts", "", f"function wide<T extends Record<string, Array<T>>>(a: T, o = {{}}): Promise<{{ a: T }}> {body}", "\nlet x;", "wide"),
+                ("a.ts", "class A { x; ", f"@Input('x') onX(a: string): {{ a: number }} {body}", " }", "onX"),
+                ("a.js", "const t = 'class A {';\n// class B {\n", f"function f() {body}", "", "f"),
+                ("a.js", "describe('class of things', ", f"() => {body}", ");", "describe"),
+                ("a.js", "let x;\n", f"exports.load = function (a) {body}", f";\nconst b = {{ a: 1, small() {small} }};", "load"),
+                ("a.js", "const r = [/`/g, /[/\"']{/];\nconst half = a / 2, ", f"reduce = state => {body}", ";", "reduce"),
+                ("a.js", "(function () { ", f"function inner() {body}", " })();", "inner"),
+                ("a.js", f"if (a) {{ {line} {line} }}\n", f"function f() {body}", "", "f"),
+                ("a.cpp", f"if constexpr (a) {{ {line} {line} }}\n", f"void f() {body}", "", "f"),
+                ("a.cpp", "namespace {\n", f"template <class T, class U> void many(T x) {body}", f"\nA::A(int x) : b(x), c(1) {small} }}", "many"),
+                ("a.cpp", 'extern "C" { ', f"static struct foo *get(int x) {body}", " }", "get"),
+                ("a.cpp", "", f'extern "C" __declspec(dllexport) int out(int x) {body}', f"\nint small() {small}", "out"),
+                ("a.cpp", "#include <a.h>\n#define F(x) { \\\n  (x\n", f"constexpr auto calc(int x) noexcept(true) -> int {body}", "\nstruct alignas(8) S { int x; };", "calc"),
+                ("a.cpp", 'auto s = R"x( " { )x";\n', f"A::A(int x) : b{{1}}, c(2) {body}", f"\nint small() {small}", "A"),
+                ("a.cpp", "", f"void odd(int x) {{ X) {body} }}", f"\nint small() {small}", "odd"),
+                ("a.js", "const express = require('express')\nconst app = express()\n", f"const handler = async (req, res) => {body}", "\napp.listen(3)", "handler"),
+                ("a.js", "'use strict'\nconst word = /a{/g\n", f"function f (a) {body}", f"\n{{ {line} {line} }}", "f"),
+                ("a.js", "module.exports = f()\n", f"exports.a =\n  exports.b = function () {body}", "\n", "a"),
+                ("a.js", "", f"const load = a =>\n async function deep(b) {body}", ";", "deep"),
+                ("a.js", "x = 1\n", f"export\nasync function f(a) {body}", "", "f"),
+                ("a.ts", "", f"function isText(a: unknown): a\n is string {body}", "\nlet x;", "isText"),
+                ("a.js", "start().catch(", f"(e) => {body}", ");", "catch"),
+                ("a.js", "new (function () { ", f"this.go = function (a) {body}", " })()", "go"),
+                ("a.ts", "class A {\n x = 1\n load(a: string): Promise<void>\n", f"load(a: number): Promise<void> {body}", f"\n match(a) {small}\n}}", "load"),
+                ("a.ts", "class A extends B {\n", f"match(url: string) {body}", f"\n small() {small}\n}}", "match"),
+                ("a.cpp", "", f"bool Parser::match(TokenType type) {body}", f"\nint small() {small}", "match"),
+                ("a.cs", "class A { ", f"void With(int x) {body}", f" void Match() {{ lock (x) {small} }} }}", "With"),
+                ("a.py", "class A:\n    @wraps(f)\n    def small(self): return 1\n    ", "async def big(self):\n" + "        a = b + c\n" * 40, "x = 1\n", "big")):
+            self.assertEqual(structure.longest(path, ahead + function + after), (worth.tokens(function), name), ahead + function + after)
+        for path, text in (("a.cs", "class A { int x; }"), ("a.py", "def f(:\n"), ("a.cpp", "void f(int x) { if (x) { "),  # an end that is not in the text
+                           ("a.cpp", f"int font[] __attribute__((aligned(4))) = {body}; T rows[] = {{ RGB(1, 2), {body} }};"), ("a.go", f"func f() {body}"),
+                           ("a.cs", f"class A(object x) : B(x) {{ int[] a = {{ 1, 2 }}; D words = new() {body}, more = new D() {body}; }} record struct P(int X) {{ }}")):
+            self.assertEqual(structure.longest(path, text), (0, ""), text)
+        apart = f"class A {{ void One() {small}\n [Fact] void Two() {body} }}"  # the first is no part of the second
+        self.assertEqual(structure.longest("a.cs", apart), (worth.tokens(f"[Fact] void Two() {body}"), "Two"))
+        start = time.perf_counter()
+        structure.longest("a.js", "= /[a " * 20000)
+        self.assertLess(time.perf_counter() - start, 10)  # not quadratic
+
+    def test_circles_of_imports_are_found(self):
+        def found(files):
+            return [(count, [part for part, _ in way]) for count, way in structure.circles(structure.links(files))]
+        sharp = {"a/One.cs": "using System;\nusing N.B;\nnamespace N.A;", "b/Two.cs": "namespace N.B {\n using N.C;\n}", "c/Three.cs": "using N.A;\nnamespace N.C;"}
+        self.assertEqual(structure.circles(structure.links(sharp)), [(3, [("N.A", "a/One.cs"), ("N.B", "b/Two.cs"), ("N.C", "c/Three.cs")])])
+        self.assertEqual(found(sharp | {"c/Three.cs": "// using N.A;\n/// <see cref=\"N.A\"/>\nnamespace N.C;"}), [])
+        self.assertEqual(found(sharp | {"b/More.cs": "using N.A;\nnamespace N.B;"}), [(3, ["N.A", "N.B"])])  # the shortest one of the group
+        rust = {"x/src/lib.rs": "mod a; mod b; use crate::a::X;", "x/src/a.rs": "use crate::{c::{D, E}, b::Y};", "x/src/b/deep.rs": "fn f() { crate::a::go() }",
+                "y/src/a.rs": "", "y/src/b.rs": "use crate::a::X;"}
+        self.assertEqual(found(rust), [(2, ["x/src/a", "x/src/b"])])
+        self.assertEqual(found(rust | {"x/src/a.rs": "//! See [`crate::b::Y`].\nuse crate::{c::{b::D}, e};"}), [])
+        script = {"src/ui/a.ts": "import type { B } from '../core/b.js';", "src/core/b.ts": "export * from \"../ui\";", "src/ui/index.ts": "import './a';", "main.ts": "import './src/ui';"}
+        self.assertEqual(found(script), [(2, ["src/core", "src/ui"])])
+        self.assertEqual(found(script | {"src/core/b.ts": "import x from 'ui'; import y from '../gone/z';"}), [])
+        self.assertEqual([count for count, _ in found(sharp | script)], [3, 2])
+        self.assertEqual(found({"a.py": "import b", "b.py": "import a"}), [])
+        self.assertEqual(found(sharp | {"c/Three.cs": "using static N.A.Tool;\nnamespace N.C;"}), [(3, ["N.A", "N.B", "N.C"])])
+        self.assertEqual(found(sharp | {"c/Three.cs": "using global::N.A;\nnamespace N.C;"}), [(3, ["N.A", "N.B", "N.C"])])
+        self.assertEqual(found(sharp | {"c/Three.cs": "using T = N.A.Tool<int>;\nnamespace N.C;"}), [(3, ["N.A", "N.B", "N.C"])])
+        self.assertEqual(found(sharp | {"c/Three.cs": "using N.A.Gone;\nnamespace N.C { class X { string s = @\"\nusing N.A;\n\"; } }"}), [])
+        for text in ("fn f() { log(\"crate::a::X\") }", "#[cfg(test)]\nuse crate::{a::X, c};\nfn f() {}", "#[cfg(test)] pub(crate) fn f() { crate::a::go() }",
+                     "#[cfg(test)]\nfn f() -> Result<(), E> { crate::a::go() }", "#[tokio::test] async fn f() { crate::a::go() }", "struct S { #[cfg(test)] x: crate::a::X, y: u8 }"):
+            self.assertEqual(found({"src/a.rs": "use crate::b::Y;", "src/b.rs": text}), [], text)
+        for text in ("#[cfg(test)] use crate::{x, y};\nuse crate::a::X;", "struct S { #[cfg(test)] x: u8, y: u8 }\nfn f() { crate::a::go() }"):
+            self.assertEqual(found({"src/a.rs": "use crate::b::Y;", "src/b.rs": text}), [(2, ["src/a", "src/b"])], text)
+        self.assertEqual(found(script | {"src/core/b.ts": "const s = `\nimport x from '../ui';`, t = \"from '../ui'\";"}), [])
+        for text in ("await import(`../ui`)", "x = require('../ui/a')", "import {\n A,\n} from '../ui/a.ts'"):
+            self.assertEqual(found(script | {"src/core/b.ts": text}), [(2, ["src/core", "src/ui"])], text)
+        self.assertEqual(found({"index.ts": "import './a/x';", "a/x.ts": "import '..';"}), [(2, [".", "a"])])
+        self.assertEqual(found({"index.ts": "import 'a/x';", "a/x.ts": "import '..';"}), [])  # a package
+
+    def test_the_survey_shows_long_functions_and_circles(self):
+        filler = "".join(f"value_{number} = call_{number}(value_{number + 1}, other_{number})\n" for number in range(120))
+        pairs = {f"p{number}/{side}/x.ts": f"import '../{other}/x';" for number in range(6) for side, other in ("ab", "ba")}
+        said = self.survey({"big.py": filler + "def long():\n" + "    a = b + c\n" * 40} | pairs)
+        self.assertRegex(said, r"(?m) big\.py \(long 2\d\d\)\r?$")
+        self.assertIn("  2 parts, the shortest circle: p0/a (x.ts) -> p0/b (x.ts) -> p0/a", said)
+        self.assertEqual(said.count("the shortest circle"), 5)
+        self.assertRegex(said, r"and 1 more groups\r?\n?$")
+        self.setUp()
+        self.assertNotIn("circle", self.survey({"big.py": filler}))
+        self.setUp()
+        marked = {"one.cs": "\ufeffusing N.B;\nnamespace N.A;", "two.cs": "using N.A;\nnamespace N.B;"}  # with a byte order mark
+        self.assertIn("N.A (one.cs) -> N.B (two.cs) -> N.A", self.survey({"big.py": filler} | marked))
+
+
+class Gaps(Case):
+    def test_damage_that_no_check_notices_is_listed(self):
+        self.installed = False  # no model is needed
+        self.make(self.files(), anyway=False, files=["calc.py", "loose.py"], knockouts=[ADD_BROKEN, LABEL_BROKEN, LOOSE_BROKEN])
+        with mock.patch.dict(os.environ, {"PATH": os.path.dirname(sys.executable) + os.pathsep + os.path.dirname(shutil.which("git"))}):
+            report = self.go(options=["--gaps"])
+        self.assertEqual((report["status"], self.exit, self.prompts), ("gaps", 0, []), report)
+        self.assertIn(f"no check notices: loose.py: {LOOSE_BROKEN['breaks']}", self.printed)
+        self.assertEqual(self.printed.count("no check notices"), 1)
+        self.setUp()
+        self.make(self.files(), anyway=False)
+        self.assertEqual((self.go(options=["--gaps"])["status"], self.exit), ("no_gaps", 0))
+        self.assertNotIn("no check notices", self.printed)
+
+    def test_damage_that_may_only_crash_is_marked(self):
+        crash = {"file": "calc.py", "find": "def add", "replace": "raise SystemExit(3)\ndef add", "breaks": "crashes"}
+        endless = {"file": "calc.py", "find": "def add", "replace": "while True: pass\ndef add", "breaks": "never ends"}
+        self.make(self.files(), knockouts=[ADD_BROKEN, crash, endless], timeout=10)
+        report = self.go(options=["--gaps"])
+        self.assertEqual([(item["breaks"], item.get("nothing_passed")) for item in report["knockouts"]],
+                         [(ADD_BROKEN["breaks"], None), ("crashes", True), ("never ends", True)], report)
+        self.assertEqual(self.printed.count("it may only have crashed"), 2)
+        self.setUp()
+        self.make(self.files(), knockouts=[endless], timeout=10, checks=[{"run": self.CHECKS[0]["run"]}])  # without a count of tests
+        self.assertEqual(self.go(options=["--gaps"])["knockouts"][0].get("nothing_passed"), True)
+
+    def test_a_mistake_in_a_knockout_stops_the_run_before_any_check(self):
+        for find in ("no such text", "return"):
+            self.setUp()
+            self.make(self.files(), knockouts=[LABEL_BROKEN, ADD_BROKEN | {"find": find}])
+            report = self.go(options=["--gaps"])
+            self.assertEqual((report["status"], self.exit, "original" in report), ("error", 1, False), report)
+            self.assertIn("exactly once", report["error"])
+
+    def test_only_one_way_to_stop_early(self):
+        with mock.patch.object(sys, "argv", ["slim.py", "x", "--gaps", "--baseline"]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            slim.main()
 
 
 class Protecting(Case):

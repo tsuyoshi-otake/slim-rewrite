@@ -37,6 +37,7 @@ def words(strings, comments):
 WORDS = {"py": words(f"{PYTHON}|{DOUBLE}|{SINGLE}", r"\#[^\n]*")} | dict.fromkeys(
     ("js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"), words(f"{DOUBLE}|{SINGLE}|{BACKTICK}", SLASHES)) | {
     "rs": words(f"{MANY_LINES}|{CHARACTER}", SLASHES)}
+ITEM = {"async", "const", "enum", "extern", "fn", "impl", "mod", "static", "struct", "trait", "type", "union", "unsafe", "use"}  # Rust
 OTHER_WORDS = words(f"{DOUBLE}|{CHARACTER}", SLASHES)
 READER = """The folders A and B hold the same source files, written in two ways. Tests have shown the same behavior for both.
 Measure the Issue Reading Volume (IRV) of each: the code that somebody who does not know these files must read to understand one
@@ -73,8 +74,9 @@ def pieces(path, text):
     return WORDS.get(path.rpartition(".")[2].lower(), OTHER_WORDS).finditer(text)
 
 
-def without_tests(text):
-    """Rust source without its test modules. Other items under a test attribute stay: most are a `use` or a `mod x;` near the top."""
+def without_tests(text, everything=False):
+    """Rust source without its test modules. Other items under a test attribute stay, unless `everything` for tests has to go: most are a
+    `use` or a `mod x;` near the top."""
     parts = [piece for piece in pieces("x.rs", text) if piece.lastgroup != "comment"]
     code = [piece[0] for piece in parts]
 
@@ -90,12 +92,16 @@ def without_tests(text):
         start, test = at, False
         while code[at:at + 2] == ["#", "["]:
             after = end(at + 1)
-            test = test or bool(re.match(r"\[ cfg \( (all \( ([^()]* , )?)?test [,)]", " ".join(code[at + 1:after])))
+            attribute = " ".join(code[at + 1:after])
+            test = test or bool(re.match(r"\[ cfg \( (all \( ([^()]* , )?)?test [,)]", attribute) or everything and re.match(r"\[ (\w+ : : )?test\b", attribute))
             at = after
         if test and code[at:at + 1] == ["pub"]:
             at = end(at + 1) if code[at + 1:at + 2] == ["("] else at + 1
-        if test and code[at:at + 1] == ["mod"] and code[at + 2:at + 3] == ["{"]:
-            at = end(at + 2)
+        if test and (everything or code[at:at + 1] == ["mod"] and code[at + 2:at + 3] == ["{"]):
+            item = code[at:at + 1] and code[at] in ITEM  # else a field, a variant or an arm
+            while at < len(code) and code[at] not in (";", "{") and (item or code[at] not in (",", ")", "]", "}")):
+                at = end(at)
+            at = end(at) if code[at:at + 1] == ["{"] else at
             kept.append(text[done:parts[start].start()])
             done = parts[at - 1].end()
         at = max(at, start + 1)
