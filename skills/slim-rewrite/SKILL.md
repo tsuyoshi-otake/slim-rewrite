@@ -68,9 +68,10 @@ This folder is the only copy of the scripts. The Codex skill `~/.codex/skills/sl
 - **.NET, also WinForms:** as in the example above. The language variable keeps `passed` independent of the language of Windows.
 - **Node:** `setup` `npm ci` when there are dependencies; check `npm test`; for `node --test`, `passed` `pass (\\d+)`.
 - **C++, MSBuild:** name `MSBuild.exe` by its full path in `build`, and run the test program as the check.
-- **Python:** check `python -m unittest` or `python -m pytest`; for `unittest`, `passed` `Ran (\\d+) tests`.
+- **Python:** check `python -m unittest` or `python -m pytest`; for `unittest`, `passed` `Ran (\\d+) tests?`.
 - Each copy starts without build output, so the first build is a full one.
 - A check that needs the `.git` folder, or files that Git does not track, fails on the original too and cannot be used.
+- Leave out checks that leave a server or another process running: a later version could be judged by the answers of an earlier one. The output of a program that hands its work to another process and ends is read for 3 more seconds only.
 - Leave out checks that change the user's real data: settings, the registry, databases, running services. They would run many times, also with broken code. Windows that a check opens appear on the user's desktop; tell the user that they may flash.
 
 ## Final statuses

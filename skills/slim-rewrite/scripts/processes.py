@@ -1,8 +1,8 @@
 """Every program that slim-rewrite starts for a job: its build and checks, and the model sessions of authors and readers.
 
 Nothing here is a sandbox. A build or a check runs like an ordinary test run, with the user's rights, network and environment.
-A Claude session gets file tools only, limited to its folder by Claude Code. A Codex session has a shell and works in the sandbox
-mode that the user chose for Codex; it is asked to stay in its folder.
+A Claude session gets file tools only, limited to its folder by Claude Code. A Codex session has a shell and works in the user's own
+sandbox mode for Codex, or in `workspace-write` when that one would not let it write; it is asked to stay in its folder.
 """
 import json
 import os
@@ -37,11 +37,15 @@ def execute(argv, cwd, timeout, env=None, stdin=b""):
     """Run argv and return (exit code, output); the code is None when the time limit ended it, children included. A process that it leaves
     in the background may hold the output open: what that writes later is not waited for."""
     chunks = []
+
+    def read():
+        with process.stdout as output:
+            chunks.extend(iter(lambda: output.read1(65536), b""))
     with tempfile.TemporaryFile() as given:
         given.write(stdin)
         given.seek(0)
         process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        reader = threading.Thread(target=lambda: chunks.extend(iter(lambda: process.stdout.read1(65536), b"")), daemon=True)
+        reader = threading.Thread(target=read, daemon=True)
         reader.start()
         note = ""
         try:

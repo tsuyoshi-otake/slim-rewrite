@@ -935,7 +935,7 @@ class Running(Case):
 
     def test_a_process_left_in_the_background_is_not_waited_for(self):
         start = time.perf_counter()
-        child = "import subprocess, sys; print('done', flush=True); subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'])"
+        child = "import subprocess, sys; print('done', flush=True); subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'], cwd=sys.prefix)"
         self.assertEqual(self.run_in_tree("python", "-c", child), (0, "done\r\n"))
         self.assertLess(time.perf_counter() - start, 9)
 
